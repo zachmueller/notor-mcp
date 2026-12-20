@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+.vscode/
+.idea/
+
+# Personal, machine-specific context (vault paths etc.)
+CLAUDE.local.md
+.claude/settings.local.json
+private/
