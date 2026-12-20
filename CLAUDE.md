@@ -26,6 +26,16 @@ and the note drift apart.
 - **Obsidian CLI errors are in-band:** `Error: …` on stdout with exit code 0. Never
   trust the exit code. `eval` snippets return a JSON envelope `{ok, error}`, and any
   output that isn't valid JSON counts as a failure.
+- **Never wait on the CLI process exiting.** About 1 call in 400 prints its answer and
+  then hangs, ignoring `SIGTERM`. Bound every call, kill with `SIGKILL`, and judge
+  completeness from the output.
+- **An `eval` snippet is one async IIFE expression,** and its envelope comes back
+  through a result temp file. `eval` stdout also carries captured console output
+  (including other sessions' CLI arguments), so never parse its first line and never
+  put raw eval stdout into a tool result.
+- **The compare-and-swap base is read with `app.vault.adapter.read` through a fixed
+  `eval`,** never with the CLI's `read` (it appends a newline) or `vault.read` (it
+  strips a BOM).
 - **`eval` payloads are fixed and parameterised.** They are never built from model input.
   The only interpolated values are JSON-encoded literals (a temp-file path and a gated
   vault-relative path). Content goes through temp files in `os.tmpdir()`, never inside
@@ -38,6 +48,13 @@ and the note drift apart.
   `stdio: "ignore"`, then `unref()`.
 - **Review server:** bind to `127.0.0.1` only, require the per-process token, and check
   the `Host` header.
+
+## Spikes
+
+`spikes/` holds the experiments that checked the design against the real CLI, editor,
+and CodeMirror, each with a `FINDINGS.md`. Start at `spikes/README.md`. Read the
+relevant findings before building the part of the backend they cover. Spike code is
+throwaway: port ideas from it, don't import it from `src/`.
 
 ## Testing against Obsidian
 

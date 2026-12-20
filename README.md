@@ -37,6 +37,9 @@ npm test           # vitest
 npm run typecheck
 ```
 
+The design's assumptions about the Obsidian CLI and the review UI were checked in
+[`spikes/`](spikes/README.md) before any of the server was written.
+
 ## License
 
 [MIT](LICENSE)
