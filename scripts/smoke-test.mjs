@@ -463,6 +463,11 @@ try {
 			recent.text.includes(`${DIR}/sub/Gamma.md`) && !recent.text.includes("Alpha.md") && !recent.text.includes("Beta.md"),
 		j([r.text, recent.text.slice(0, 200)]),
 	);
+	check(
+		"a date filter keeps the folders among direct children and drops them from a recursive listing",
+		paths(r.text).includes(`${DIR}/sub/`) && !paths(recent.text).some((p) => p.endsWith("/")),
+		j([paths(r.text).filter((p) => p.endsWith("/")).length, paths(recent.text).filter((p) => p.endsWith("/")).length]),
+	);
 
 	r = await call("list_vault", { path: DIR, recursive: true, limit: 100 });
 	check(
@@ -507,7 +512,10 @@ try {
 	);
 
 	r = await call("get_backlinks", { path: `${DIR}/Alpha.md`, limit: 1 });
-	check("get_backlinks honours its limit", r.text === `${DIR}/Beta.md\n(2 more not shown)`, j(r.text));
+	check("get_backlinks honours its limit and says how to continue", r.text === `${DIR}/Beta.md\n(2 more not shown. Continue with offset=1.)`, j(r.text));
+
+	r = await call("get_backlinks", { path: `${DIR}/Alpha.md`, limit: 5, offset: 1 });
+	check("get_backlinks continues from an offset", r.text === [`${DIR}/Big.md`, `${DIR}/sub/Gamma.md`].join("\n"), j(r.text));
 
 	r = await call("get_backlinks", { path: `${DIR}/Error line.md` });
 	check("get_backlinks with none returns (none)", r.text === "(none)", j(r.text));

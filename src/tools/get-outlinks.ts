@@ -3,11 +3,14 @@
 //
 // A link into an excluded folder is still listed, marked `(excluded: true)`: the link
 // text is in the note anyway. Nothing more is said about its target.
+//
+// Each section shows at most `OUTLINKS_MAX` entries and half of `LIST_MAX_CHARS`, and
+// says how many it left out. There is no paging here.
 
 import { z } from "zod";
-import { OUTLINKS_MAX } from "../limits.js";
+import { LIST_MAX_CHARS, OUTLINKS_MAX } from "../limits.js";
 import { fold } from "../paths.js";
-import { existingNote, isResult, ok, type ToolContext, type ToolResult } from "./context.js";
+import { existingNote, fitLines, isResult, ok, type ToolContext, type ToolResult } from "./context.js";
 
 export const name = "get_outlinks";
 export const description = "Returns all notes that the specified note links TO.";
@@ -18,8 +21,10 @@ export const inputSchema = {
 
 const section = (entries: string[]): string => {
 	if (entries.length === 0) return "(none)";
-	const rest = entries.length - OUTLINKS_MAX;
-	return entries.slice(0, OUTLINKS_MAX).join("\n") + (rest > 0 ? `\n(${rest} more not shown)` : "");
+	const upToMax = entries.slice(0, OUTLINKS_MAX);
+	const shown = upToMax.slice(0, fitLines(upToMax, LIST_MAX_CHARS / 2));
+	const rest = entries.length - shown.length;
+	return shown.join("\n") + (rest > 0 ? `\n(${rest} more not shown)` : "");
 };
 
 export async function run(ctx: ToolContext, args: { path: string }): Promise<ToolResult> {

@@ -35,21 +35,23 @@ export const SEARCH_LINE_LEAD_CHARS = 80;
 export const SEARCH_MAX_CHARS = 16_000;
 
 /**
- * `list_vault`: items per page by default, and the most a call may ask for.
- *
- * The most was 500 until a real listing of 500 files came to 50,703 characters, about
- * 100 per line, and Claude Code saved it to a file. At 200, a page stays under the cap
- * as long as its lines average less than 250 characters.
+ * `list_vault`, `get_backlinks` and `get_outlinks`: a list ends early once it reaches
+ * this many characters, whatever its limit on items. A limit on items alone is not
+ * enough: a real listing of 500 files came to 50,703 characters, about 100 per line,
+ * and Claude Code saved it to a file.
  */
-export const LIST_DEFAULT_LIMIT = 50;
-export const LIST_MAX_LIMIT = 200;
+export const LIST_MAX_CHARS = 24_000;
 
-/**
- * `get_backlinks`: paths returned by default, and the most a call may ask for. Paths
- * are shorter than `list_vault` lines: 500 real ones came to 14,101 characters.
- */
+/** `list_vault`: items per page by default, and the most a call may ask for. */
+export const LIST_DEFAULT_LIMIT = 50;
+export const LIST_MAX_LIMIT = 500;
+
+/** `get_backlinks`: paths per page by default, and the most a call may ask for. */
 export const BACKLINKS_DEFAULT_LIMIT = 50;
 export const BACKLINKS_MAX_LIMIT = 500;
 
-/** `get_outlinks`: entries shown per section. */
+/**
+ * `get_outlinks`: entries shown per section. The two sections share `LIST_MAX_CHARS`
+ * equally.
+ */
 export const OUTLINKS_MAX = 200;

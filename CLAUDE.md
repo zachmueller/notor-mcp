@@ -18,6 +18,13 @@ and the note drift apart.
 - `NOTOR_SMOKE_VAULT=<scratch> npm run smoke`: the built server against the real CLI
   in a scratch vault (run `npm run build` first; see "Testing against Obsidian")
 
+## The registered server runs this checkout
+
+Claude Code starts `dist/index.js` from the main checkout, at user scope, in every
+session and with no permission prompt. So a build here is live against the real vault
+at the next session start. Build unfinished work (write tools that are not done) in a
+git worktree, and build in the main checkout only what is ready for the real vault.
+
 ## Invariants (don't break these)
 
 - **stdout belongs to the MCP protocol.** Log to stderr only. A stray `console.log`

@@ -32,6 +32,22 @@ export function clamp(value: number | undefined, fallback: number, min: number, 
 	return Math.max(min, Math.min(max, n));
 }
 
+/**
+ * How many of `lines`, from the first, fit in `maxChars` when joined with newlines.
+ * At least one, so that a call always makes progress.
+ */
+export function fitLines(lines: readonly string[], maxChars: number): number {
+	let size = 0;
+	let count = 0;
+	for (const line of lines) {
+		const added = line.length + (count > 0 ? 1 : 0);
+		if (count > 0 && size + added > maxChars) break;
+		size += added;
+		count++;
+	}
+	return count;
+}
+
 type Passed = Extract<GateDecision, { decision: "approved" | "gated" }>;
 
 /**

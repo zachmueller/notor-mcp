@@ -3,10 +3,11 @@ import { FakeVaultBackend } from "../backend/fake.js";
 import { BackendError } from "../backend/types.js";
 import { PathGate } from "../gate.js";
 import {
-	CLAUDE_CODE_MAX_RESULT_CHARS, LIST_MAX_LIMIT, READ_PAGE_MAX_BYTES, SEARCH_LINE_MAX_CHARS, SEARCH_MAX_CHARS,
+	CLAUDE_CODE_MAX_RESULT_CHARS, LIST_MAX_CHARS, LIST_MAX_LIMIT, OUTLINKS_MAX, READ_PAGE_MAX_BYTES,
+	SEARCH_LINE_MAX_CHARS, SEARCH_MAX_CHARS,
 } from "../limits.js";
 import { parsePrefix } from "../paths.js";
-import { runTool, type ToolContext, type ToolResult } from "./context.js";
+import { fitLines, runTool, type ToolContext, type ToolResult } from "./context.js";
 import { stripFrontmatter } from "./frontmatter.js";
 import * as getBacklinks from "./get-backlinks.js";
 import * as getOutlinks from "./get-outlinks.js";
@@ -385,36 +386,71 @@ describe("list_vault", () => {
 		expect(text(await listVault.run(ctx, { path: "ai", offset: 9 }))).toContain("past the last one");
 	});
 
-	it("stays under Claude Code's output cap at the largest limit, with long paths", async () => {
+	it("ends a page early at the character cap, whatever the limit, and continues from there", async () => {
 		// In a real vault, 500 recently modified files came to 50,703 characters, about
 		// 100 per line, and Claude Code saved the result to a file. These lines are 153.
 		const files: Record<string, string> = {};
 		for (let i = 0; i < 600; i++) files[`archive/${"long note name ".repeat(7)}${String(i).padStart(4, "0")}.md`] = "text\n";
 		const { ctx } = setup(files);
-		const result = await listVault.run(ctx, { recursive: true, limit: 100_000 });
-		const lines = text(result).split("\n");
-		expect(lines).toHaveLength(LIST_MAX_LIMIT + 1);
-		expect(lines[0]).toHaveLength(153);
-		expect(lines.at(-1)).toMatch(new RegExp(`^\\(\\d+ more not shown\\. Continue with offset=${LIST_MAX_LIMIT}\\.\\)$`));
-		expect(text(result).length).toBeLessThan(CLAUDE_CODE_MAX_RESULT_CHARS);
+
+		const seen: string[] = [];
+		let offset = 0;
+		let pages = 0;
+		for (;;) {
+			const result = await listVault.run(ctx, { recursive: true, limit: LIST_MAX_LIMIT, offset });
+			const lines = text(result).split("\n");
+			const next = /^\(\d+ more not shown\. Continue with offset=(\d+)\.\)$/.exec(lines.at(-1) ?? "");
+			const items = next ? lines.slice(0, -1) : lines;
+			expect(items.join("\n").length).toBeLessThanOrEqual(LIST_MAX_CHARS);
+			expect(text(result).length).toBeLessThan(CLAUDE_CODE_MAX_RESULT_CHARS / 2);
+			seen.push(...items);
+			pages++;
+			if (!next) break;
+			// The offset in the footer is the number of items returned so far.
+			expect(Number(next[1])).toBe(seen.length);
+			offset = Number(next[1]);
+		}
+		// 153 characters and a newline per line: 155 lines fit, not the 500 asked for.
+		expect(pages).toBe(4);
+		expect(seen).toHaveLength(603);
+		expect(new Set(seen).size).toBe(603);
+		expect(seen.slice(-3)).toEqual(["ai/", "ai/empty/", "archive/"]);
 	});
 
 	it("filters files by modified time, with an ISO time or a duration counted back from now", async () => {
 		const { ctx } = setup();
 		// ai/Alpha 00:00, ai/Beta 00:01, ai/sub/Gamma 00:02, ai/Self 00:03.
 		const after = await listVault.run(ctx, { path: "ai", recursive: true, modified_after: "2026-01-01T00:02:00Z" });
-		expect(paths(after)).toEqual(["ai/Self.md", "ai/sub/Gamma.md", "ai/empty/", "ai/sub/"]);
+		expect(paths(after)).toEqual(["ai/Self.md", "ai/sub/Gamma.md"]);
 		const before = await listVault.run(ctx, { path: "ai", recursive: true, modified_before: "2026-01-01T00:01:00Z" });
-		expect(paths(before)).toEqual(["ai/Beta.md", "ai/Alpha.md", "ai/empty/", "ai/sub/"]);
+		expect(paths(before)).toEqual(["ai/Beta.md", "ai/Alpha.md"]);
 		const both = await listVault.run(ctx, {
 			path: "ai", recursive: true, modified_after: "2026-01-01T00:01:00Z", modified_before: "2026-01-01T00:02:00Z",
 		});
-		expect(paths(both)).toEqual(["ai/sub/Gamma.md", "ai/Beta.md", "ai/empty/", "ai/sub/"]);
+		expect(paths(both)).toEqual(["ai/sub/Gamma.md", "ai/Beta.md"]);
 
 		// "90s ago" as a duration: two minutes back from 00:03:30 is 00:01:30.
 		const now = Date.UTC(2026, 0, 1, 0, 3, 30);
 		const recent = await listVault.run(ctx, { path: "ai", recursive: true, modified_after: "2m" }, now);
-		expect(paths(recent)).toEqual(["ai/Self.md", "ai/sub/Gamma.md", "ai/empty/", "ai/sub/"]);
+		expect(paths(recent)).toEqual(["ai/Self.md", "ai/sub/Gamma.md"]);
+	});
+
+	it("keeps the folders in a date-filtered listing of direct children, and drops them when recursive", async () => {
+		const { ctx } = setup();
+		const filter = { path: "ai", modified_after: "2026-01-01T00:02:00Z" };
+		// Not recursive: the subfolders show where to look further.
+		expect(paths(await listVault.run(ctx, filter))).toEqual(["ai/Self.md", "ai/empty/", "ai/sub/"]);
+		expect(paths(await listVault.run(ctx, { ...filter, sort_by: "alphabetical" }))).toEqual([
+			"ai/empty/", "ai/sub/", "ai/Self.md",
+		]);
+		// Recursive: files only, in either order, so no folder comes before a match.
+		expect(paths(await listVault.run(ctx, { ...filter, recursive: true, sort_by: "alphabetical" }))).toEqual([
+			"ai/Self.md", "ai/sub/Gamma.md",
+		]);
+		// And with no match there is nothing to list, where the folders used to be.
+		expect((await listVault.run(ctx, { path: "ai", recursive: true, modified_after: "2030-01-01" })).blocks).toEqual([
+			"ai/ has nothing modified in that time.",
+		]);
 	});
 
 	it("says so when nothing was modified in that time, and rejects a bad time", async () => {
@@ -466,8 +502,42 @@ describe("get_backlinks", () => {
 	it("caps the list and says how many are left out", async () => {
 		const { ctx } = setup();
 		expect((await getBacklinks.run(ctx, { path: "ai/Alpha.md", limit: 2 })).blocks).toEqual([
-			"ai/Beta.md\nai/Self.md\n(2 more not shown)",
+			"ai/Beta.md\nai/Self.md\n(2 more not shown. Continue with offset=2.)",
 		]);
+	});
+
+	it("pages with offset, and says when the offset is past the last linking note", async () => {
+		const { ctx } = setup();
+		expect((await getBacklinks.run(ctx, { path: "ai/Alpha.md", limit: 2, offset: 2 })).blocks).toEqual([
+			"ai/sub/Gamma.md\nnotes/Journal.md",
+		]);
+		expect((await getBacklinks.run(ctx, { path: "ai/Alpha.md", limit: 1, offset: 1 })).blocks).toEqual([
+			"ai/Self.md\n(2 more not shown. Continue with offset=2.)",
+		]);
+		expect((await getBacklinks.run(ctx, { path: "ai/Alpha.md", offset: 4 })).blocks).toEqual([
+			"ai/Alpha.md has 4 linking notes. offset=4 is past the last one.",
+		]);
+	});
+
+	it("ends a page early at the character cap, and every linking note can still be reached", async () => {
+		const files: Record<string, string> = { "Hub.md": "hub\n" };
+		for (let i = 0; i < 614; i++) files[`notes/${"long note name ".repeat(6)}${String(i).padStart(4, "0")}.md`] = "see [[Hub]]\n";
+		const { ctx } = setup(files);
+
+		const seen: string[] = [];
+		let offset = 0;
+		for (;;) {
+			const lines = text(await getBacklinks.run(ctx, { path: "Hub", limit: 500, offset })).split("\n");
+			const next = /^\(\d+ more not shown\. Continue with offset=(\d+)\.\)$/.exec(lines.at(-1) ?? "");
+			const items = next ? lines.slice(0, -1) : lines;
+			expect(items.join("\n").length).toBeLessThanOrEqual(LIST_MAX_CHARS);
+			seen.push(...items);
+			if (!next) break;
+			offset = Number(next[1]);
+		}
+		expect(seen).toHaveLength(614);
+		expect(new Set(seen).size).toBe(614);
+		expect(seen.length).toBeGreaterThan(500);
 	});
 
 	it("uses a default limit for a hub note", async () => {
@@ -476,7 +546,7 @@ describe("get_backlinks", () => {
 		const { ctx } = setup(files);
 		const lines = text(await getBacklinks.run(ctx, { path: "Hub" })).split("\n");
 		expect(lines).toHaveLength(51);
-		expect(lines[50]).toBe("(8 more not shown)");
+		expect(lines[50]).toBe("(8 more not shown. Continue with offset=50.)");
 	});
 
 	it("says (none), and refuses an excluded note", async () => {
@@ -505,6 +575,40 @@ describe("get_outlinks", () => {
 	it("refuses an excluded note", async () => {
 		const { ctx } = setup();
 		expect((await getOutlinks.run(ctx, { path: "vault-tools" })).isError).toBe(true);
+	});
+
+	it("caps each section by entries and by characters, and says how many it left out", async () => {
+		// Short names: the entry limit ends the section. Long names: the characters do.
+		const short = Array.from({ length: 250 }, (_, i) => `n${String(i).padStart(3, "0")}`);
+		const long = Array.from({ length: 250 }, (_, i) => `${"long note name ".repeat(7)}${String(i).padStart(3, "0")}`);
+		const files: Record<string, string> = {
+			"Short.md": short.map((n) => `[[${n}]]`).join(" "),
+			"Long.md": long.map((n) => `[[${n}]] [[missing ${n}]]`).join(" "),
+		};
+		for (const n of [...short, ...long]) files[`notes/${n}.md`] = "x\n";
+		const { ctx } = setup(files);
+
+		const byEntries = text(await getOutlinks.run(ctx, { path: "Short.md" })).split("\n");
+		expect(byEntries).toHaveLength(1 + OUTLINKS_MAX + 1 + 3);
+		expect(byEntries[OUTLINKS_MAX + 1]).toBe("(50 more not shown)");
+
+		const byChars = text(await getOutlinks.run(ctx, { path: "Long.md" }));
+		expect(byChars.length).toBeLessThan(LIST_MAX_CHARS + 200);
+		const [resolved = "", unresolved = ""] = byChars.split("\n\nUnresolved:\n");
+		const shown = (section: string) => section.split("\n").filter((l) => l.includes("long note name")).length;
+		expect(shown(resolved)).toBeLessThan(OUTLINKS_MAX);
+		expect(resolved.endsWith(`(${250 - shown(resolved)} more not shown)`)).toBe(true);
+		expect(unresolved.endsWith(`(${250 - shown(unresolved)} more not shown)`)).toBe(true);
+	});
+});
+
+describe("fitLines", () => {
+	it("counts the lines that fit when joined with newlines, and never returns none", () => {
+		expect(fitLines([], 10)).toBe(0);
+		expect(fitLines(["abc", "def", "ghi"], 100)).toBe(3);
+		expect(fitLines(["abc", "def", "ghi"], 7)).toBe(2); // "abc\ndef" is 7
+		expect(fitLines(["abc", "def", "ghi"], 6)).toBe(1);
+		expect(fitLines(["a line that is longer than the cap", "next"], 5)).toBe(1);
 	});
 });
 

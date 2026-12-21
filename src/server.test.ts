@@ -68,7 +68,7 @@ describe("the MCP server", () => {
 				required: [],
 			},
 			read_frontmatter: { all: ["path"], required: ["path"] },
-			get_backlinks: { all: ["limit", "path"], required: ["path"] },
+			get_backlinks: { all: ["limit", "offset", "path"], required: ["path"] },
 			get_outlinks: { all: ["path"], required: ["path"] },
 		});
 	});

@@ -5,12 +5,17 @@
 // Backed by a fixed `eval` that returns every folder and file below the folder, with
 // each file's modified time and size. The result is text, one item per line, not
 // Notor's JSON: a folder as `path/`, a file as `path  (modified, size)`.
+//
+// Two things differ from Notor. A page also ends early at `LIST_MAX_CHARS`, so that it
+// stays under Claude Code's output cap. And a recursive listing with a date filter
+// holds files only: every folder below the start would otherwise follow the few files
+// that matched (in a real vault, about 460 files and then 4,230 folders).
 
 import { z } from "zod";
 import type { FileEntry } from "../backend/types.js";
-import { LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT } from "../limits.js";
+import { LIST_DEFAULT_LIMIT, LIST_MAX_CHARS, LIST_MAX_LIMIT } from "../limits.js";
 import { fold, parentOf } from "../paths.js";
-import { clamp, existingFolder, fail, isResult, ok, type ToolContext, type ToolResult } from "./context.js";
+import { clamp, existingFolder, fail, fitLines, isResult, ok, type ToolContext, type ToolResult } from "./context.js";
 import { isoTime, parseTimeBounds, withinBounds } from "./time-bound.js";
 
 export const name = "list_vault";
@@ -69,8 +74,10 @@ export async function run(ctx: ToolContext, args: ListVaultArgs, now: number = D
 
 	// The backend lists everything below the folder. Keep direct children unless asked.
 	const wanted = (p: string) => (args.recursive || parentOf(p) === folder.path) && !ctx.gate.isExcluded(p);
-	// As in Notor, a date filter applies to files. Folders have no date and stay.
-	const folders = listing.folders.filter(wanted).sort(byName);
+	const filtered = bounds.after !== null || bounds.before !== null;
+	// As in Notor, a date filter applies to files. Folders have no date: the direct
+	// children stay, to show where to look further, and a recursive listing drops them.
+	const folders = filtered && args.recursive ? [] : listing.folders.filter(wanted).sort(byName);
 	const files = listing.files.filter((file) => wanted(file.path) && withinBounds(file.mtime, bounds));
 
 	// last_modified: newest first, then the folders. alphabetical: folders first.
@@ -83,10 +90,10 @@ export async function run(ctx: ToolContext, args: ListVaultArgs, now: number = D
 				];
 
 	const where = folder.path === "" ? "The vault root" : `${folder.path}/`;
-	const filtered = bounds.after !== null || bounds.before !== null;
 	if (items.length === 0) return ok(filtered ? `${where} has nothing modified in that time.` : `${where} is empty.`);
-	const page = items.slice(offset, offset + limit);
-	if (page.length === 0) return ok(`${where} has ${items.length} items. offset=${offset} is past the last one.`);
+	const upToLimit = items.slice(offset, offset + limit);
+	if (upToLimit.length === 0) return ok(`${where} has ${items.length} items. offset=${offset} is past the last one.`);
+	const page = upToLimit.slice(0, fitLines(upToLimit, LIST_MAX_CHARS));
 	const rest = items.length - offset - page.length;
 	const footer = rest > 0 ? `\n(${rest} more not shown. Continue with offset=${offset + page.length}.)` : "";
 	return ok(page.join("\n") + footer);
