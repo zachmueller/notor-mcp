@@ -36,8 +36,9 @@ explained in the linked findings.
 5. **Do not use `processFrontMatter`.** Edit frontmatter in the MCP with a line splice
    and apply it through the same compare-and-swap as every other write. (05)
 6. **A whole-note overwrite drops unsaved typing** in an open editor. `write_note` on
-   an existing note therefore refuses while the note has unsaved typing, and retries
-   after the autosave. (04)
+   an existing note therefore refuses while the note has unsaved typing. (04; spike 09
+   showed that a retry after the autosave always ends in `stale`, so the refusal goes
+   back to Claude at once.)
 7. **Set `diffConfig` on the merge view.** With the package default, any note over
    about 32 KB shows as one chunk. (06)
 8. **Keep `read_note` results under Claude Code's MCP output cap,** with paging or a

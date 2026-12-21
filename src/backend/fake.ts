@@ -6,14 +6,18 @@
 // - `search` returns one entry per match, with the whole line
 // - `list` is recursive and gives each file's modified time and size
 // - `realpath` follows the symlinks it was told about
+// - `applyNote` is a compare-and-swap with the same unsaved-typing guard as the
+//   snippet (`guard.ts`), against editors a test opens with `openEditor`
+// - `createNote` refuses a path that exists in any case
 //
 // It is not a model of Obsidian. Link resolution in particular is the simple case
 // only: by name, or by a path suffix, with the shortest path winning.
 
 import { parse as parseYaml } from "yaml";
+import { guardEdit, type EditorView } from "./guard.js";
 import {
-	BackendError, type FolderListing, type NoteContent, type Outlinks, type PathStat, type SearchHit,
-	type VaultBackend,
+	BackendError, type ApplyResult, type CreateResult, type FolderListing, type NoteContent, type Outlinks,
+	type PathStat, type SearchHit, type VaultBackend,
 } from "./types.js";
 import { fold, parentOf } from "../paths.js";
 
@@ -225,4 +229,84 @@ export class FakeVaultBackend implements VaultBackend {
 		this.enter("outlinks", path);
 		return this.links(path);
 	}
+
+	// ── Writes ─────────────────────────────────────────────────────────────────────
+
+	/**
+	 * Open an editor on a note. `typed` is the editor's buffer (by default the file as
+	 * it is); `dirty` is `view.dirty`, or "missing" for a view without the field.
+	 * Returns the view, so a test can type into it or save it.
+	 */
+	openEditor(path: string, typed?: string, dirty: boolean | "missing" = typed !== undefined): FakeEditor {
+		const editor: FakeEditor = { path, buffer: typed ?? this.files.get(path) ?? "", dirty };
+		this.editors.push(editor);
+		return editor;
+	}
+
+	/** What Obsidian's autosave does: write each dirty view's buffer and clear its flag. */
+	autosave(path?: string): void {
+		for (const editor of this.editors) {
+			if (path !== undefined && editor.path !== path) continue;
+			if (editor.dirty === true || (editor.dirty === "missing" && editor.buffer !== this.files.get(editor.path))) {
+				this.write(editor.path, editor.buffer);
+				if (editor.dirty === true) editor.dirty = false;
+			}
+		}
+	}
+
+	/** Every applied write, in order. */
+	readonly writes: Array<{ path: string; content: string }> = [];
+	/** Called inside `applyNote` after the base has been read and before the write. */
+	beforeApply: ((path: string) => void) | null = null;
+	/** Set to make the next write fail with this error, writing nothing. */
+	failNextWrite: BackendError | null = null;
+	private readonly editors: FakeEditor[] = [];
+
+	private views(path: string): EditorView[] {
+		return this.editors
+			.filter((e) => e.path === path)
+			.map((e) => ({ buffer: e.buffer, dirty: e.dirty === "missing" ? undefined : e.dirty }));
+	}
+
+	private takeFailure(): void {
+		const failure = this.failNextWrite;
+		this.failNextWrite = null;
+		if (failure) throw failure;
+	}
+
+	async applyNote(path: string, base: string, next: string): Promise<ApplyResult> {
+		this.enter("applyNote", path);
+		const current = this.files.get(path);
+		if (current === undefined) return { status: "not-found" };
+		this.beforeApply?.(path);
+		const now = this.files.get(path) ?? "";
+		const guard = guardEdit(base, next, this.views(path));
+		if (now !== base) return { status: "stale", dirtyFlagMissing: guard.flagMissing };
+		if (guard.refused) return { status: "open-and-dirty", reason: guard.refused, dirtyFlagMissing: guard.flagMissing };
+		this.takeFailure();
+		this.write(path, next);
+		this.writes.push({ path, content: next });
+		// An open, clean editor takes the change in, as Obsidian's does.
+		for (const editor of this.editors) if (editor.path === path && editor.dirty !== true) editor.buffer = next;
+		return { status: "applied", dirtyFlagMissing: guard.flagMissing };
+	}
+
+	async createNote(path: string, content: string): Promise<CreateResult> {
+		this.enter("createNote", path);
+		const existing = this.findInsensitive(path);
+		if (existing) return { status: "exists", path: existing.path };
+		const parent = parentOf(path);
+		const folder = parent === "" ? null : this.findInsensitive(parent);
+		if (folder && folder.kind === "file") return { status: "exists", path: folder.path };
+		this.takeFailure();
+		this.write(path, content);
+		this.writes.push({ path, content });
+		return { status: "created" };
+	}
+}
+
+export interface FakeEditor {
+	readonly path: string;
+	buffer: string;
+	dirty: boolean | "missing";
 }

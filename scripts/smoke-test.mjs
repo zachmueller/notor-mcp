@@ -13,8 +13,12 @@
 //   its window).
 // - Everything it creates is inside `notor-mcp-spike/` in that vault, plus temp folders
 //   under os.tmpdir(), and all of it is deleted at the end.
-// - The server under test is read-only. The only writes are the fixtures, written
-//   straight to the vault's folder, and the cleanup.
+// - Besides the fixtures (written straight to the vault's folder) and the cleanup, the
+//   only writes are the server's own, into `notor-mcp-spike/smoke/approved/`, the one
+//   folder its config approves. Its change log goes to a temp file, never to
+//   ~/.notor-mcp/.
+// - The unsaved-typing checks open notes of the scratch vault in its window and type
+//   into them with editor transactions, as spike 09 did, and close the tabs again.
 //
 // The scratch vault may be on a case-sensitive volume. Path-case checks therefore also
 // go through folders that are symlinked in from os.tmpdir(), which is not.
@@ -29,6 +33,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { runCli } from "../dist/backend/cli-runner.js";
+import { ObsidianCliBackend } from "../dist/backend/obsidian-cli.js";
 import { DEFAULT_OBSIDIAN_BIN } from "../dist/config.js";
 import { READ_PAGE_MAX_BYTES, SEARCH_LINE_MAX_CHARS } from "../dist/limits.js";
 
@@ -142,12 +147,18 @@ const notes = {
 	// A real U+FFFD character: valid UTF-8, unlike the damaged file written below.
 	"Real fffd.md": "a\uFFFDb\n",
 	"excluded/Hidden.md": "Hidden links to [[Alpha]]. needle in an excluded note\n",
+	// For the write tools, under the approved folder.
+	"approved/Doc.md": "---\nstatus: draft # keep this comment\ntags: [a, b]\n---\n\n# Doc\n\nFirst paragraph.\nSecond   paragraph.\n",
+	"approved/Crlf.md": "one\r\ntwo\r\nthree\r\n",
+	"approved/Typing.md": Array.from({ length: 8 }, (_, i) => `line ${i + 1}\n`).join(""),
+	"approved/Overwrite.md": "old text\n",
 };
 
 const tmpBase = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "notor-mcp-smoke-")));
 const linkedExcluded = path.join(tmpBase, "linked-excluded");
 const linkedOpen = path.join(tmpBase, "linked-open");
 const configFile = path.join(tmpBase, "config.json");
+const changeLog = path.join(tmpBase, "changes.jsonl");
 const emptyHome = path.join(tmpBase, "empty-home");
 
 /** Notes that get a modified time in the past, to check sorting and filtering by date. */
@@ -244,7 +255,236 @@ const baseConfig = {
 	obsidianBin: BIN,
 	autoApprovePaths: [`${DIR}/approved/`],
 	excludePaths: [`${DIR}/excluded/`, `${DIR}/Linked-Excluded`],
+	changeLog,
+	reviewsDir: path.join(tmpBase, "reviews"),
 };
+
+// ── Write tools ───────────────────────────────────────────────────────────────────
+
+const A = `${DIR}/approved`;
+const disk = (rel) => fs.readFile(path.join(root, rel), "utf8");
+const exists = (rel) => fs.access(path.join(root, rel)).then(() => true, () => false);
+const AUTOSAVE_WAIT = 3_500;
+
+/** Every markdown view of a note, in pane order (spike 09). */
+const VIEWS =
+	"const views = []; app.workspace.iterateAllLeaves(l => { const v = l.view; if (v && v.file && v.file.path === P.path && v.getViewType() === 'markdown') views.push(v); });" +
+	"if (!views.length) throw new Error('note is not open');";
+const typeInto = (rel, text, line, ch) =>
+	evalValue(VIEWS + "views[0].editor.replaceRange(P.text, { line: P.line, ch: P.ch }); return views[0].dirty;", { path: rel, text, line, ch });
+const closeTabs = () =>
+	evalValue(
+		"const ls = []; app.workspace.iterateAllLeaves(l => { if (l.view && l.view.file && l.view.file.path.startsWith(P.dir)) ls.push(l); }); ls.forEach(l => l.detach()); return ls.length;",
+		{ dir: SCRATCH },
+	);
+async function openNote(rel) {
+	await closeTabs();
+	await cli(["open", `path=${rel}`]);
+	const want = await disk(rel);
+	await waitFor(`the editor to show ${rel}`, () =>
+		evalValue(VIEWS + "return views[0].editor.getValue() === P.content && views[0].dirty === false;", { path: rel, content: want }).catch(() => false),
+	);
+}
+const changeLines = async () =>
+	(await fs.readFile(changeLog, "utf8").catch(() => "")).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+
+async function writeChecks({ call }) {
+	let r;
+
+	// ── write_note: create ───────────────────────────────────────────────────────
+	const created = "# Created\n\nNo final newline, a CRLF\r\nand $& ${x} in it";
+	r = await call("write_note", { path: `${A}/new/deep/Created`, content: created });
+	check(
+		"write_note creates a note and its folders, byte for byte",
+		!r.isError && r.text === `Note created: ${A}/new/deep/Created.md (${created.length} characters)` && (await disk(`${A}/new/deep/Created.md`)) === created,
+		`${j(r.text)} ${r.ms} ms`,
+	);
+	r = await call("read_note", { path: `${A}/new/deep/Created`, include_frontmatter: true });
+	check("...and Obsidian has indexed it: read_note returns it", !r.isError && r.blocks[0] === created, j(r.blocks[0]));
+
+	r = await call("write_note", { path: `${A}/plan`, content: "would clobber" });
+	check(
+		"write_note to an existing note's name in another case is an overwrite of that note, refused until it has been read",
+		r.isError && /has not been read/.test(r.text) && r.text.includes(`${A}/Plan.md`) && (await disk(`${A}/Plan.md`)) === "plan\n" && !(await exists(`${A}/Plan 1.md`)),
+		r.text,
+	);
+
+	// The create snippet on its own, through the real CLI: the name collision that the
+	// gate did not see (another session created the note in between).
+	{
+		const backend = new ObsidianCliBackend({ bin: BIN, vault });
+		const same = await backend.createNote(`${A}/Plan.md`, "x");
+		const otherCase = await backend.createNote(`${A}/PLAN.md`, "x");
+		check(
+			"a create over an existing note is refused, also in another case, and Obsidian picks no 'Plan 1.md'",
+			same.status === "exists" && same.path === `${A}/Plan.md` && otherCase.status === "exists" && otherCase.path === `${A}/Plan.md` &&
+				(await disk(`${A}/Plan.md`)) === "plan\n" && !(await exists(`${A}/Plan 1.md`)) && !(await exists(`${A}/PLAN.md`)),
+			j([same, otherCase]),
+		);
+	}
+
+	// ── write_note: overwrite ────────────────────────────────────────────────────
+	r = await call("write_note", { path: `${A}/Overwrite`, content: "new\n" });
+	check(
+		"write_note refuses to overwrite a note that has not been read in this session",
+		r.isError && /has not been read/.test(r.text) && (await disk(`${A}/Overwrite.md`)) === "old text\n",
+		r.text,
+	);
+
+	await call("read_note", { path: `${A}/Overwrite` });
+	r = await call("write_note", { path: `${A}/Overwrite`, content: "new text, no newline" });
+	check(
+		"after read_note, write_note overwrites it byte for byte",
+		!r.isError && r.text === `Note updated: ${A}/Overwrite.md (20 characters)` && (await disk(`${A}/Overwrite.md`)) === "new text, no newline",
+		`${j(r.text)} ${r.ms} ms`,
+	);
+
+	const doc = notes["approved/Doc.md"];
+	r = await call("read_note", { path: `${A}/Doc` });
+	const docBody = r.blocks[0];
+	r = await call("write_note", { path: `${A}/Doc`, content: `${docBody}Third paragraph.\n` });
+	check(
+		"write_note without frontmatter keeps the note's frontmatter, byte for byte",
+		!r.isError && /existing frontmatter was kept/.test(r.blocks[1] ?? "") && (await disk(`${A}/Doc.md`)) === `${doc}Third paragraph.\n`,
+		j(await disk(`${A}/Doc.md`)),
+	);
+
+	// A stale base: the note changes on disk after read_note.
+	await call("read_note", { path: `${A}/Overwrite` });
+	await fs.writeFile(path.join(root, A, "Overwrite.md"), "changed behind the server's back\n");
+	r = await call("write_note", { path: `${A}/Overwrite`, content: "should not land\n" });
+	check(
+		"write_note refuses when the note changed on disk since it was read (stale base), and writes nothing",
+		r.isError && /changed since it was last read/.test(r.text) && (await disk(`${A}/Overwrite.md`)) === "changed behind the server's back\n",
+		r.text,
+	);
+	{
+		// The compare-and-swap itself, through the real CLI: a wrong base leaves content and mtime alone.
+		const backend = new ObsidianCliBackend({ bin: BIN, vault });
+		const before = await fs.stat(path.join(root, A, "Overwrite.md"));
+		const stale = await backend.applyNote(`${A}/Overwrite.md`, "not the base\n", "should not land\n");
+		const after = await fs.stat(path.join(root, A, "Overwrite.md"));
+		check(
+			"the guarded apply with a stale base reports stale and leaves content and mtime untouched",
+			stale.status === "stale" && after.mtimeMs === before.mtimeMs && (await disk(`${A}/Overwrite.md`)) === "changed behind the server's back\n",
+			j(stale),
+		);
+	}
+
+	// ── replace_in_note ──────────────────────────────────────────────────────────
+	r = await call("replace_in_note", {
+		path: `${A}/Doc`,
+		changes: [
+			{ old_text: "First paragraph.", new_text: "First paragraph, edited." },
+			{ old_text: "Second paragraph.", new_text: "Second, matched despite extra spaces." },
+		],
+	});
+	check(
+		"replace_in_note applies edits in order, with the lenient matcher",
+		!r.isError && r.text === `Applied 2 replacements to ${A}/Doc.md` &&
+			(await disk(`${A}/Doc.md`)) ===
+				`${doc.replace("First paragraph.", "First paragraph, edited.").replace("Second   paragraph.", "Second, matched despite extra spaces.")}Third paragraph.\n`,
+		`${j(r.text)} ${r.ms} ms`,
+	);
+
+	r = await call("replace_in_note", { path: `${A}/Crlf`, changes: [{ old_text: "two", new_text: "TWO" }] });
+	check("replace_in_note keeps CRLF line endings", !r.isError && (await disk(`${A}/Crlf.md`)) === "one\r\nTWO\r\nthree\r\n", j(await disk(`${A}/Crlf.md`)));
+
+	r = await call("replace_in_note", { path: `${A}/Doc`, changes: [{ old_text: "no such text", new_text: "x" }] });
+	check("replace_in_note that matches nothing writes nothing", r.isError && /did not match any text/.test(r.text), r.text);
+
+	// ── update_frontmatter ───────────────────────────────────────────────────────
+	const beforeFm = await disk(`${A}/Doc.md`);
+	r = await call("update_frontmatter", { path: `${A}/Doc`, set: { reviewed: true, related: ["[[Alpha]]"] }, remove: ["tags"] });
+	const afterFm = await disk(`${A}/Doc.md`);
+	check(
+		"update_frontmatter splices only the named keys: the comment and the body are untouched",
+		!r.isError && r.text === `Updated frontmatter on ${A}/Doc.md: set 2 properties, removed 1 property` &&
+			afterFm === beforeFm.replace("tags: [a, b]\n", "").replace("---\n\n# Doc", 'reviewed: true\nrelated:\n  - "[[Alpha]]"\n---\n\n# Doc'),
+		j(afterFm.slice(0, 120)),
+	);
+	r = await call("read_frontmatter", { path: `${A}/Doc` });
+	check("...and Obsidian reads the new properties", j(JSON.parse(r.text)) === j({ status: "draft", reviewed: true, related: ["[[Alpha]]"] }), r.text);
+
+	// ── outside the approved folder ──────────────────────────────────────────────
+	r = await call("write_note", { path: `${DIR}/Beta`, content: "x" });
+	const r2 = await call("replace_in_note", { path: `${DIR}/Beta`, changes: [{ old_text: "Beta", new_text: "B" }] });
+	check(
+		"a write outside autoApprovePaths is refused, says nothing was written and that staging is not built, and writes nothing",
+		r.isError && r2.isError && /^Nothing was written\..*staging is not built yet/.test(r.text) && /staging is not built yet/.test(r2.text) &&
+			(await disk(`${DIR}/Beta.md`)) === notes["Beta.md"],
+		r.text,
+	);
+
+	// ── unsaved typing in an open note (spike 09) ────────────────────────────────
+	const T = `${A}/Typing.md`;
+	const seed = notes["approved/Typing.md"];
+	try {
+		// a. A whole-note overwrite while there is unsaved typing: refused at once.
+		await call("read_note", { path: T });
+		await openNote(T);
+		const dirty = await typeInto(T, " TYPED", 1, 6);
+		r = await call("write_note", { path: T, content: "replacement\n" });
+		const right = await disk(T);
+		await sleep(AUTOSAVE_WAIT);
+		check(
+			"write_note on a note with unsaved typing is refused at once as open-and-dirty; Obsidian then saves the typing",
+			dirty === true && r.isError && /unsaved typing/.test(r.text) && r.ms < 2_000 && right === seed &&
+				(await disk(T)) === seed.replace("line 2", "line 2 TYPED"),
+			`${r.ms} ms; ${r.text}`,
+		);
+
+		// b. A one-line edit far from the typing: applied at once, and both survive.
+		const b = await disk(T);
+		await openNote(T);
+		await typeInto(T, " TYPED", 0, 6);
+		r = await call("replace_in_note", { path: T, changes: [{ old_text: "line 7", new_text: "LINE 7" }] });
+		await sleep(AUTOSAVE_WAIT);
+		check(
+			"replace_in_note far from the unsaved typing applies at once, and the typing survives the autosave",
+			!r.isError && r.ms < 2_000 && (await disk(T)) === b.replace("line 1", "line 1 TYPED").replace("line 7", "LINE 7"),
+			`${r.ms} ms; ${j(await disk(T))}`,
+		);
+
+		// c. An edit next to the typing: the server waits for the autosave, matches
+		//    again on what was saved, and applies.
+		const c = await disk(T);
+		await openNote(T);
+		await typeInto(T, " TYPED", 3, 6);
+		r = await call("replace_in_note", { path: T, changes: [{ old_text: "line 5", new_text: "LINE 5" }] });
+		await sleep(AUTOSAVE_WAIT);
+		check(
+			"replace_in_note next to the unsaved typing waits for the autosave, then applies; both end up on disk",
+			!r.isError && r.ms >= 2_000 && (await disk(T)) === c.replace("line 4", "line 4 TYPED").replace("line 5", "LINE 5"),
+			`${r.ms} ms; ${j(r.text)}; ${j(await disk(T))}`,
+		);
+
+		// d. A multi-line rewrite over the typed line (spike 09, B1): after the autosave
+		//    the old text no longer matches, so nothing is written and the typing is kept.
+		const d = await disk(T);
+		await openNote(T);
+		await typeInto(T, " TYPED", 2, 6);
+		r = await call("replace_in_note", { path: T, changes: [{ old_text: "line 2 TYPED\nline 3\nline 4 TYPED", new_text: "rewritten block" }] });
+		await sleep(AUTOSAVE_WAIT);
+		check(
+			"a multi-line replace over the typed line is held for the autosave and then does not match: the typing is kept",
+			r.isError && /did not match any text/.test(r.text) && r.ms >= 2_000 && (await disk(T)) === d.replace("line 3\n", "line 3 TYPED\n"),
+			`${r.ms} ms; ${r.text}`,
+		);
+	} finally {
+		await closeTabs().catch(() => {});
+	}
+
+	// ── the change log ───────────────────────────────────────────────────────────
+	const lines = await changeLines();
+	const mode = (await fs.stat(changeLog)).mode & 0o777;
+	check(
+		"every applied write has one change-log line, with hashes and a diff, in a file only its owner can read",
+		lines.length === 8 && lines[0].tool === "write_note" && lines[0].beforeHash === null && lines[0].reviewId === null &&
+			lines.every((l) => typeof l.diff === "string" && l.diff.includes("+++ b/") && /^s-[0-9a-f]{8}$/.test(l.session)) && mode === 0o600,
+		j(lines.map((l) => `${l.tool} ${l.path.slice(DIR.length + 1)}`)),
+	);
+}
 
 let server;
 const extra = [];
@@ -255,8 +495,8 @@ try {
 
 	const tools = (await server.client.listTools()).tools.map((t) => t.name).sort();
 	check(
-		"the server lists its six read tools",
-		j(tools) === j(["get_backlinks", "get_outlinks", "list_vault", "read_frontmatter", "read_note", "search_vault"]),
+		"the server lists its six read tools and three write tools",
+		j(tools) === j(["get_backlinks", "get_outlinks", "list_vault", "read_frontmatter", "read_note", "replace_in_note", "search_vault", "update_frontmatter", "write_note"]),
 		j(tools),
 	);
 
@@ -527,6 +767,8 @@ try {
 			`Resolved:\n${DIR}/Beta.md\n${DIR}/excluded/Hidden.md (excluded: true)\n${DIR}/linked-excluded/Linked Note.md (excluded: true)\n\nUnresolved:\nMissing Note`,
 		j(r.text),
 	);
+
+	await writeChecks(server);
 
 	// ── Many calls in a row: the hang must be survived every time ────────────────
 	{

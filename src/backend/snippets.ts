@@ -15,7 +15,8 @@
 // - A snippet never signals failure by throwing. Everything is caught and reported in
 //   the envelope.
 // - Temp files are in `os.tmpdir()`, never inside the vault, and are created with
-//   mode 0600. The caller removes them in a `finally`.
+//   mode 0600. The caller removes them in a `finally`. A write snippet's content comes
+//   in through `A.input`, which the snippet also removes in its own `finally`.
 
 /** Writes the envelope to the result file. Shared by every snippet. */
 const DONE = `const done = (r) => { fs.writeFileSync(A.out + '.part', JSON.stringify(r), { encoding: 'utf8', mode: 0o600 }); fs.renameSync(A.out + '.part', A.out); return 'done'; };`;
@@ -28,6 +29,8 @@ const wrap = (body: string) => `(async () => {
 		${body}
 	} catch (e) {
 		return done({ ok: false, error: 'exception', message: String(e && e.message || e) });
+	} finally {
+		if (A.input) { try { fs.unlinkSync(A.input); } catch (e) {} }
 	}
 })()`;
 
@@ -120,6 +123,97 @@ export const OUTLINKS = wrap(`
 			resolved: Object.keys(app.metadataCache.resolvedLinks[A.path] || {}),
 			unresolved: Object.keys(app.metadataCache.unresolvedLinks[A.path] || {}),
 		} });`);
+
+/**
+ * The guarded compare-and-swap: every change to an existing note goes through it.
+ * Args: `{out, input, path}`. `A.input` holds `{base, next}` as JSON.
+ *
+ * Ported from `APPLY_GUARDED` in spikes/09-overwrite-guard/run.mjs, which builds on
+ * `APPLY` in spikes/02-eval-compare-and-swap/run.mjs. `src/backend/guard.ts` has the
+ * same rule in TypeScript, and the tests check the two against each other.
+ *
+ * - `vault.process` hands the callback the file's current text, which is what
+ *   `adapter.read` returns (spike 03). The callback is synchronous, so the base is
+ *   compared as a string. On a mismatch it returns the text unchanged, which
+ *   `process` does not write (spike 02).
+ * - The guard looks at every markdown view of the note, in every pane and window
+ *   (only the pane that was typed in has `dirty` set). It refuses when the lines the
+ *   edit replaces overlap or touch lines with unsaved typing, and for a CRLF note
+ *   with unsaved typing anywhere. A view without a boolean `dirty` is judged by its
+ *   buffer, and the result says `dirtyFlag: 'missing'`.
+ * - The guard runs up front and again inside the callback, right before the write.
+ */
+export const APPLY = wrap(`
+		const { base, next } = JSON.parse(fs.readFileSync(A.input, 'utf8'));
+		const file = app.vault.getAbstractFileByPath(A.path);
+		if (!file || file.children) return done({ ok: false, error: 'not-found' });
+		const views = [];
+		app.workspace.iterateAllLeaves((leaf) => {
+			const v = leaf.view;
+			if (v && v.file && v.file.path === A.path && typeof v.getViewType === 'function' && v.getViewType() === 'markdown') views.push(v);
+		});
+		const lines = (s) => s.replace(/\\r\\n/g, '\\n').split('\\n');
+		const changed = (a, b) => {
+			let p = 0;
+			while (p < a.length && p < b.length && a[p] === b[p]) p++;
+			let s = 0;
+			while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+			return [p, a.length - s];
+		};
+		const B = lines(base);
+		const crlf = base.includes('\\r\\n');
+		const edit = changed(B, lines(next));
+		let flagMissing = false;
+		const guard = () => {
+			for (const v of views) {
+				const buffer = lines(v.getViewData());
+				let unsaved = v.dirty;
+				if (typeof unsaved !== 'boolean') {
+					flagMissing = true;
+					unsaved = buffer.join('\\n') !== B.join('\\n');
+				}
+				if (!unsaved) continue;
+				if (crlf) return 'crlf';
+				const user = changed(B, buffer);
+				if (user[0] <= edit[1] && user[1] >= edit[0]) return 'overlap';
+			}
+			return null;
+		};
+		const flag = () => (flagMissing ? { dirtyFlag: 'missing' } : {});
+		let refused = guard();
+		if (refused) return done({ ok: false, error: 'open-and-dirty', reason: refused, ...flag() });
+		let stale = false;
+		await app.vault.process(file, (cur) => {
+			if (cur !== base) { stale = true; return cur; }
+			refused = guard();
+			return refused ? cur : next;
+		});
+		if (stale) return done({ ok: false, error: 'stale', ...flag() });
+		if (refused) return done({ ok: false, error: 'open-and-dirty', reason: refused, ...flag() });
+		return done({ ok: true, ...flag() });`);
+
+/**
+ * Create a note that must not exist yet. Args: `{out, input, path}`. `A.input` holds
+ * `{content}` as JSON.
+ *
+ * Ported from `CREATE` in spikes/02-eval-compare-and-swap/run.mjs. The CLI's own
+ * `create` cannot be used: on a name collision it silently picks `Name 1.md`. The
+ * lookup ignores case, so a note that differs only in case counts as existing.
+ * Missing parent folders are created first.
+ */
+export const CREATE = wrap(`
+		const { content } = JSON.parse(fs.readFileSync(A.input, 'utf8'));
+		const lookup = (p) => app.vault.getAbstractFileByPath(p) || app.vault.getAbstractFileByPathInsensitive(p);
+		const existing = lookup(A.path);
+		if (existing) return done({ ok: false, error: 'exists', path: existing.path });
+		const parent = A.path.includes('/') ? A.path.slice(0, A.path.lastIndexOf('/')) : '';
+		if (parent) {
+			const folder = lookup(parent);
+			if (!folder) await app.vault.createFolder(parent);
+			else if (!folder.children) return done({ ok: false, error: 'exists', path: folder.path });
+		}
+		await app.vault.create(A.path, content);
+		return done({ ok: true });`);
 
 /** Put the arguments into a snippet as one JSON literal. */
 export function fillSnippet(snippet: string, args: Readonly<Record<string, string>>): string {

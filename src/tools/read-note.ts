@@ -48,6 +48,9 @@ export async function run(ctx: ToolContext, args: ReadNoteArgs): Promise<ToolRes
 
 	const read = await ctx.backend.readNote(note.path);
 	if (read === null) return fail(`Note not found: ${note.path}`);
+	// What write_note checks an overwrite against: the whole note, whichever part of it
+	// this call returns.
+	ctx.writes.reads.record(note.path, read.content);
 
 	const text = args.include_frontmatter ? read.content : stripFrontmatter(read.content);
 	const offset = Math.max(1, Math.floor(args.offset ?? 1));

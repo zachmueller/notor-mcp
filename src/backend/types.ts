@@ -60,6 +60,33 @@ export interface Outlinks {
 	unresolved: string[];
 }
 
+/**
+ * What the guarded compare-and-swap did. Nothing was written unless `status` is
+ * `applied`.
+ */
+export type ApplyResult =
+	| {
+			status: "applied";
+			/** An open view of the note had no boolean `view.dirty`, so its buffer decided. */
+			dirtyFlagMissing: boolean;
+	  }
+	/** The note on disk no longer equals the base the edit was computed from. */
+	| { status: "stale"; dirtyFlagMissing: boolean }
+	/**
+	 * An open editor has unsaved typing that the edit would land on: the lines the edit
+	 * replaces overlap or touch the typed lines (`overlap`), or the note has CRLF line
+	 * endings and has unsaved typing anywhere (`crlf`).
+	 */
+	| { status: "open-and-dirty"; reason: "overlap" | "crlf"; dirtyFlagMissing: boolean }
+	/** The index has no note at that exact path. */
+	| { status: "not-found" };
+
+/** What a create did. Nothing was written unless `status` is `created`. */
+export type CreateResult =
+	| { status: "created" }
+	/** A file or folder already exists at the path, ignoring case. */
+	| { status: "exists"; path: string };
+
 export interface VaultBackend {
 	/** Absolute path of the vault root on disk. */
 	vaultRoot(): Promise<string>;
@@ -99,6 +126,19 @@ export interface VaultBackend {
 
 	/** What a note links to. */
 	outlinks(path: string): Promise<Outlinks>;
+
+	/**
+	 * Replace a note's text with `next`, only if it still equals `base` exactly and no
+	 * open editor has unsaved typing where the edit lands. The one write path for every
+	 * change to an existing note. `path` must be the indexed path.
+	 */
+	applyNote(path: string, base: string, next: string): Promise<ApplyResult>;
+
+	/**
+	 * Create a note that must not exist yet, with any missing parent folders. A path
+	 * that exists in another case counts as existing.
+	 */
+	createNote(path: string, content: string): Promise<CreateResult>;
 }
 
 export type BackendErrorKind =
@@ -122,6 +162,11 @@ export type BackendErrorKind =
 	| "spawn-failed"
 	/** A fixed `eval` snippet left no valid result. */
 	| "eval-failed"
+	/**
+	 * A write was sent and Obsidian did not confirm it, and reading the note again
+	 * could not settle whether it happened.
+	 */
+	| "write-unknown"
 	/** The file or folder is not in the index. */
 	| "not-found"
 	/** The search pattern is not a valid regular expression. */

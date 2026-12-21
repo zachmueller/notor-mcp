@@ -7,8 +7,10 @@
 // - is judged by its output, never by its exit code (see `cli-parse.ts`)
 // - gets its `eval` answer from a result file, never from stdout
 // - is retried for a few seconds while the vault answers `Command "…" not found`,
-//   which is what a vault that is still loading says. Nothing in this file writes,
-//   so a retry is always safe.
+//   which is what a vault that is still loading says. That answer means the command
+//   did not run, so a retry is safe for a write too.
+// - for a write, never sends it a second time to find out whether the first one
+//   happened: an unconfirmed write is settled by reading the note again.
 
 import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -18,10 +20,10 @@ import {
 	classifyEvalWithoutResult, classifyResult, parseBacklinks, parseProperties, parseSearch, parseVaultInfo,
 } from "./cli-parse.js";
 import { runCli, type CliResult, type CliRunner } from "./cli-runner.js";
-import { fillSnippet, LIST, OUTLINKS, READ_NOTE, RESOLVE_LINKPATH, STAT } from "./snippets.js";
+import { APPLY, CREATE, fillSnippet, LIST, OUTLINKS, READ_NOTE, RESOLVE_LINKPATH, STAT } from "./snippets.js";
 import {
-	BackendError, type FileEntry, type FolderListing, type NoteContent, type Outlinks, type PathStat,
-	type SearchHit, type VaultBackend,
+	BackendError, type ApplyResult, type CreateResult, type FileEntry, type FolderListing, type NoteContent,
+	type Outlinks, type PathStat, type SearchHit, type VaultBackend,
 } from "./types.js";
 import { silentLog, type Logger } from "../log.js";
 
@@ -171,18 +173,28 @@ export class ObsidianCliBackend implements VaultBackend {
 	/**
 	 * Run a fixed snippet and read its envelope from the result file. With `content`,
 	 * the snippet also writes a file of its own (`A.tmp`), which is returned as text.
+	 * With `input`, that text is written to a file first and passed as `A.input`: this
+	 * is how note content reaches a write snippet, never inside the code.
 	 */
 	private evalSnippet(
 		snippet: string,
 		args: Readonly<Record<string, string>>,
 		content = false,
+		input?: string,
 	): Promise<{ envelope: Envelope; content: string | null }> {
 		return this.whileLoading(async () => {
 			const base = path.join(this.tmpDir, `notor-mcp-${randomBytes(8).toString("hex")}`);
 			const out = `${base}.result`;
 			const tmp = `${base}.content`;
+			const inputFile = `${base}.input`;
 			try {
-				const code = fillSnippet(snippet, content ? { ...args, out, tmp } : { ...args, out });
+				const all: Record<string, string> = { ...args, out };
+				if (content) all["tmp"] = tmp;
+				if (input !== undefined) {
+					await fs.writeFile(inputFile, input, { encoding: "utf8", mode: 0o600, flag: "wx" });
+					all["input"] = inputFile;
+				}
+				const code = fillSnippet(snippet, all);
 				const result = await this.exec(["eval", `code=${code}`]);
 
 				let envelope: Envelope | null = null;
@@ -207,9 +219,48 @@ export class ObsidianCliBackend implements VaultBackend {
 				}
 				return { envelope, content: content && envelope.ok ? await fs.readFile(tmp, "utf8") : null };
 			} finally {
-				await Promise.all([out, `${out}.part`, tmp].map((file) => fs.rm(file, { force: true })));
+				await Promise.all([out, `${out}.part`, tmp, inputFile].map((file) => fs.rm(file, { force: true })));
 			}
 		});
+	}
+
+	/**
+	 * Run a write snippet. When Obsidian leaves no envelope (the client hung and was
+	 * killed, or the result file is missing), the write may or may not have happened,
+	 * so `settle` reads the note again to find out. A write is never sent twice to find
+	 * out (design note: "A write whose outcome is unknown is checked by reading the note
+	 * again").
+	 */
+	private async writeSnippet<T>(
+		snippet: string,
+		vaultPath: string,
+		input: string,
+		settle: (now: NoteContent | null) => T | null,
+	): Promise<{ envelope: Envelope } | { settled: T }> {
+		try {
+			const { envelope } = await this.evalSnippet(snippet, { path: vaultPath }, false, input);
+			return { envelope };
+		} catch (e) {
+			if (!(e instanceof BackendError) || (e.kind !== "timeout" && e.kind !== "eval-failed")) throw e;
+			let now: NoteContent | null;
+			try {
+				now = await this.readNote(vaultPath);
+			} catch {
+				throw new BackendError(
+					"write-unknown",
+					`Obsidian did not confirm the write to ${vaultPath}, and the note could not be read to check. Read it again before you change it.`,
+				);
+			}
+			const settled = settle(now);
+			if (settled !== null) {
+				this.log(`a write to ${vaultPath} was not confirmed; reading the note again showed it ${JSON.stringify(settled)}`);
+				return { settled };
+			}
+			throw new BackendError(
+				"write-unknown",
+				`Obsidian did not confirm the write to ${vaultPath}, and the note is now different from both the old and the new text. Read it again before you change it.`,
+			);
+		}
 	}
 
 	// ── VaultBackend ───────────────────────────────────────────────────────────────
@@ -314,5 +365,51 @@ export class ObsidianCliBackend implements VaultBackend {
 			throw new BackendError("eval-failed", "Obsidian returned an unexpected result for a link lookup.");
 		}
 		return { resolved: value.resolved, unresolved: value.unresolved };
+	}
+
+	async applyNote(vaultPath: string, base: string, next: string): Promise<ApplyResult> {
+		const nothingWritten = new BackendError(
+			"eval-failed",
+			`Obsidian did not confirm the write to ${vaultPath}. The note is unchanged: nothing was written. Try again.`,
+		);
+		const outcome = await this.writeSnippet<ApplyResult>(APPLY, vaultPath, JSON.stringify({ base, next }), (now) => {
+			if (now?.content === next) return { status: "applied", dirtyFlagMissing: false };
+			if (now?.content === base) throw nothingWritten;
+			return null;
+		});
+		if ("settled" in outcome) return outcome.settled;
+		const { envelope } = outcome;
+		const dirtyFlagMissing = (envelope as { dirtyFlag?: unknown }).dirtyFlag === "missing";
+		if (envelope.ok) return { status: "applied", dirtyFlagMissing };
+		switch (envelope.error) {
+			case "stale":
+				return { status: "stale", dirtyFlagMissing };
+			case "not-found":
+				return { status: "not-found" };
+			case "open-and-dirty": {
+				const reason = (envelope as { reason?: unknown }).reason;
+				if (reason === "overlap" || reason === "crlf") return { status: "open-and-dirty", reason, dirtyFlagMissing };
+				break;
+			}
+		}
+		throw new BackendError("eval-failed", "Obsidian returned an unexpected result for a write.");
+	}
+
+	async createNote(vaultPath: string, content: string): Promise<CreateResult> {
+		const outcome = await this.writeSnippet<CreateResult>(CREATE, vaultPath, JSON.stringify({ content }), (now) => {
+			if (now === null) {
+				throw new BackendError(
+					"eval-failed",
+					`Obsidian did not confirm the creation of ${vaultPath}, and there is no note there: nothing was written. Try again.`,
+				);
+			}
+			return now.content === content ? { status: "created" } : { status: "exists", path: vaultPath };
+		});
+		if ("settled" in outcome) return outcome.settled;
+		const { envelope } = outcome;
+		if (envelope.ok) return { status: "created" };
+		const existing = (envelope as { path?: unknown }).path;
+		if (envelope.error === "exists" && typeof existing === "string") return { status: "exists", path: existing };
+		throw new BackendError("eval-failed", "Obsidian returned an unexpected result for a create.");
 	}
 }

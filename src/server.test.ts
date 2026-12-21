@@ -5,7 +5,9 @@ import { FakeVaultBackend } from "./backend/fake.js";
 import { BackendError } from "./backend/types.js";
 import { PathGate } from "./gate.js";
 import { parsePrefix } from "./paths.js";
+import { MemoryChangeLog } from "./change-log.js";
 import { createServer } from "./server.js";
+import { newWriteState } from "./tools/context.js";
 
 // The six tools as an MCP client sees them, over an in-memory transport.
 
@@ -23,7 +25,7 @@ async function connect() {
 		},
 	});
 	const gate = new PathGate({ autoApprovePaths: [parsePrefix("ai/")], excludePaths: [parsePrefix("shared/")] }, backend);
-	const server = createServer({ backend, gate, log: () => {} });
+	const server = createServer({ backend, gate, log: () => {}, writes: newWriteState(new MemoryChangeLog()) });
 	const client = new Client({ name: "test", version: "0.0.0" });
 	const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
 	await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
@@ -38,7 +40,7 @@ async function connect() {
 }
 
 describe("the MCP server", () => {
-	it("offers exactly the six read tools, with Notor's names and descriptions", async () => {
+	it("offers exactly the six read tools and the three write tools, with Notor's names and descriptions", async () => {
 		const { client } = await connect();
 		const { tools } = await client.listTools();
 		expect(Object.fromEntries(tools.map((t) => [t.name, t.description]))).toEqual({
@@ -48,6 +50,11 @@ describe("the MCP server", () => {
 			read_frontmatter: "Read the parsed YAML frontmatter of a note as structured key-value data.",
 			get_backlinks: "Returns all notes in the vault that link TO the specified note.",
 			get_outlinks: "Returns all notes that the specified note links TO.",
+			write_note:
+				"Create a new note or overwrite an existing note's entire content. For very large content (roughly 1,000+ words), first write a skeleton with placeholder markers, then fill each section with follow-up replace_in_note edits.",
+			replace_in_note:
+				"Make targeted find/replace edits within a note. Ideal for filling in a skeleton section by section: target one placeholder marker per edit.",
+			update_frontmatter: "Add, modify, or remove specific frontmatter properties.",
 		});
 	});
 
@@ -70,7 +77,34 @@ describe("the MCP server", () => {
 			read_frontmatter: { all: ["path"], required: ["path"] },
 			get_backlinks: { all: ["limit", "offset", "path"], required: ["path"] },
 			get_outlinks: { all: ["path"], required: ["path"] },
+			write_note: { all: ["content", "path"], required: ["path", "content"] },
+			replace_in_note: { all: ["changes", "path"], required: ["path", "changes"] },
+			update_frontmatter: { all: ["path", "remove", "set"], required: ["path"] },
 		});
+	});
+
+	it("describes the items of replace_in_note's changes", async () => {
+		const { client } = await connect();
+		const { tools } = await client.listTools();
+		const changes = tools.find((t) => t.name === "replace_in_note")?.inputSchema.properties?.["changes"] as
+			{ type: string; items: { properties: Record<string, unknown>; required: string[] } };
+		expect(changes.type).toBe("array");
+		expect(Object.keys(changes.items.properties).sort()).toEqual(["new_text", "old_text"]);
+		expect(changes.items.required).toEqual(["old_text", "new_text"]);
+	});
+
+	it("applies a write over the protocol, and refuses one outside autoApprovePaths", async () => {
+		const { call, backend } = await connect();
+		expect(await call("replace_in_note", { path: "ai/Beta", changes: [{ old_text: "needle", new_text: "pin" }] })).toEqual({
+			blocks: ["Applied 1 replacement to ai/Beta.md"], isError: false,
+		});
+		expect((await backend.readNote("ai/Beta.md"))?.content).toBe("Back to [[Alpha]]. pin\n");
+		expect((await call("update_frontmatter", { path: "ai/Alpha", set: { status: "done" } })).blocks[0]).toBe(
+			"Updated frontmatter on ai/Alpha.md: set 1 property",
+		);
+		const outside = await call("write_note", { path: "notes/New", content: "x" });
+		expect(outside.isError).toBe(true);
+		expect(outside.blocks[0]).toMatch(/^Nothing was written\..*staging is not built yet/);
 	});
 
 	it("answers each tool", async () => {

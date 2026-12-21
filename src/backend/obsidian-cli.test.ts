@@ -319,3 +319,120 @@ describe("realpathAllowMissing", () => {
 		expect(await realpathAllowMissing(path.join(tmpDir, "plain/New.md"))).toBe(path.join(real, "plain/New.md"));
 	});
 });
+
+describe("ObsidianCliBackend: writes", () => {
+	/**
+	 * Plays Obsidian for the write snippets and for the read that settles an unconfirmed
+	 * write. `onWrite` gets the snippet's input and returns the envelope to leave, or
+	 * null to leave none (a client that was killed before the result was written).
+	 */
+	const writeRunner = (
+		disk: { content: string | null },
+		onWrite: (input: Record<string, string>, code: string) => unknown | null,
+		killed: CliResult["killed"] = "no",
+	): CliRunner => async (_bin, argv) => {
+		const args = snippetArgs(argv);
+		const code = argv.find((a) => a.startsWith("code=")) ?? "";
+		if (code.includes("adapter.read(A.path)")) {
+			if (disk.content === null) await fs.writeFile(args["out"] as string, JSON.stringify({ ok: false, error: "not-found" }));
+			else {
+				await fs.writeFile(args["tmp"] as string, disk.content);
+				await fs.writeFile(args["out"] as string, JSON.stringify({ ok: true, value: { validUtf8: true } }));
+			}
+			return answer("=> done\n");
+		}
+		const input = JSON.parse(await fs.readFile(args["input"] as string, "utf8")) as Record<string, string>;
+		const envelope = onWrite(input, code);
+		if (envelope !== null) await fs.writeFile(args["out"] as string, JSON.stringify(envelope));
+		return envelope === null ? answer("", { code: null, killed }) : answer("=> done\n");
+	};
+
+	it("applyNote passes base and next through a temp file, not in the code, and removes it", async () => {
+		const seen: Array<Record<string, string>> = [];
+		const { backend, calls } = backendWith(writeRunner({ content: "old" }, (input) => {
+			seen.push(input);
+			return { ok: true };
+		}));
+		const secret = "note text that must not be in argv";
+		expect(await backend.applyNote("ai/n.md", "old", secret)).toEqual({ status: "applied", dirtyFlagMissing: false });
+		expect(seen).toEqual([{ base: "old", next: secret }]);
+		expect(calls[0]?.join(" ")).not.toContain(secret);
+		expect(calls[0]?.join(" ")).toContain("vault.process");
+		expect(await leftovers()).toEqual([]);
+	});
+
+	it("applyNote maps every envelope", async () => {
+		const result = (envelope: unknown) => backendWith(writeRunner({ content: "x" }, () => envelope)).backend.applyNote("ai/n.md", "a", "b");
+		expect(await result({ ok: false, error: "stale" })).toEqual({ status: "stale", dirtyFlagMissing: false });
+		expect(await result({ ok: false, error: "not-found" })).toEqual({ status: "not-found" });
+		expect(await result({ ok: false, error: "open-and-dirty", reason: "overlap", dirtyFlag: "missing" })).toEqual({
+			status: "open-and-dirty", reason: "overlap", dirtyFlagMissing: true,
+		});
+		expect(await result({ ok: false, error: "open-and-dirty", reason: "crlf" })).toEqual({ status: "open-and-dirty", reason: "crlf", dirtyFlagMissing: false });
+		expect(await result({ ok: true, dirtyFlag: "missing" })).toEqual({ status: "applied", dirtyFlagMissing: true });
+		await expect(result({ ok: false, error: "open-and-dirty" })).rejects.toMatchObject({ kind: "eval-failed" });
+		await expect(result({ ok: false, error: "something-else" })).rejects.toMatchObject({ kind: "eval-failed" });
+	});
+
+	it("an unconfirmed apply is settled by reading the note, never by sending it again", async () => {
+		const disk = { content: "old" as string | null };
+		let writes = 0;
+		const killedAfterWriting = backendWith(writeRunner(disk, (input) => {
+			writes++;
+			disk.content = input["next"] ?? null;
+			return null;
+		}, "timeout"));
+		expect(await killedAfterWriting.backend.applyNote("ai/n.md", "old", "new")).toEqual({ status: "applied", dirtyFlagMissing: false });
+		expect(writes).toBe(1);
+
+		disk.content = "old";
+		const killedBeforeWriting = backendWith(writeRunner(disk, () => null, "timeout"));
+		await expect(killedBeforeWriting.backend.applyNote("ai/n.md", "old", "new")).rejects.toMatchObject({
+			kind: "eval-failed", message: expect.stringMatching(/nothing was written/),
+		});
+
+		disk.content = "someone else's";
+		const changed = backendWith(writeRunner(disk, () => null, "timeout"));
+		await expect(changed.backend.applyNote("ai/n.md", "old", "new")).rejects.toMatchObject({ kind: "write-unknown" });
+		expect(await leftovers()).toEqual([]);
+	});
+
+	it("does not settle by reading when the write never ran (Obsidian not running)", async () => {
+		const { backend, calls } = backendWith(sequence(NOT_RUNNING));
+		await expect(backend.applyNote("ai/n.md", "a", "b")).rejects.toMatchObject({ kind: "obsidian-not-running" });
+		expect(calls).toHaveLength(1);
+	});
+
+	it("createNote passes the content through a temp file and maps the envelope", async () => {
+		const seen: unknown[] = [];
+		const created = backendWith(writeRunner({ content: null }, (input, code) => {
+			seen.push(input);
+			expect(code).toContain("vault.create");
+			return { ok: true };
+		}));
+		expect(await created.backend.createNote("ai/n.md", "hello")).toEqual({ status: "created" });
+		expect(seen).toEqual([{ content: "hello" }]);
+		const exists = backendWith(writeRunner({ content: null }, () => ({ ok: false, error: "exists", path: "ai/N.md" })));
+		expect(await exists.backend.createNote("ai/n.md", "x")).toEqual({ status: "exists", path: "ai/N.md" });
+		expect(await leftovers()).toEqual([]);
+	});
+
+	it("an unconfirmed create is settled by reading the path", async () => {
+		const disk = { content: null as string | null };
+		const wrote = backendWith(writeRunner(disk, (input) => {
+			disk.content = input["content"] ?? null;
+			return null;
+		}, "timeout"));
+		expect(await wrote.backend.createNote("ai/n.md", "hello")).toEqual({ status: "created" });
+
+		disk.content = null;
+		await expect(backendWith(writeRunner(disk, () => null, "timeout")).backend.createNote("ai/n.md", "x")).rejects.toMatchObject({
+			kind: "eval-failed", message: expect.stringMatching(/nothing was written/),
+		});
+
+		disk.content = "another session's note";
+		expect(await backendWith(writeRunner(disk, () => null, "timeout")).backend.createNote("ai/n.md", "x")).toEqual({
+			status: "exists", path: "ai/n.md",
+		});
+	});
+});

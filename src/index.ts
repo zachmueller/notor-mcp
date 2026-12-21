@@ -5,13 +5,16 @@
 //
 // stdout belongs to the MCP protocol. Everything else goes to stderr.
 
+import { randomBytes } from "node:crypto";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ObsidianCliBackend } from "./backend/obsidian-cli.js";
+import { FileChangeLog } from "./change-log.js";
 import { ConfigError, loadConfig, resolveConfigPath } from "./config.js";
 import { PathGate } from "./gate.js";
 import { stderrLog as log } from "./log.js";
 import { createServer } from "./server.js";
 import { checkStartup } from "./startup.js";
+import { newWriteState } from "./tools/context.js";
 
 async function main(): Promise<void> {
 	const argv = process.argv.slice(2);
@@ -26,12 +29,16 @@ async function main(): Promise<void> {
 
 	const backend = new ObsidianCliBackend({ bin: config.obsidianBin, vault: config.vault, log });
 	const gate = new PathGate(config, backend);
-	const server = createServer({ backend, gate, log });
+	// One server process serves one Claude Code session, so its id names the session in
+	// the change log.
+	const session = `s-${randomBytes(4).toString("hex")}`;
+	const writes = newWriteState(new FileChangeLog(config.changeLog, session));
+	const server = createServer({ backend, gate, log, writes });
 
 	// Connect first: the handshake must not wait for Obsidian. The check only reports.
 	// Each tool call finds out for itself whether Obsidian can be reached.
 	await server.connect(new StdioServerTransport());
-	log(`serving vault "${config.vault}" (config: ${configPath})`);
+	log(`serving vault "${config.vault}" (config: ${configPath}, session ${session})`);
 
 	const startup = await checkStartup({ bin: config.obsidianBin, vault: config.vault });
 	log(

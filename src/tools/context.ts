@@ -1,13 +1,40 @@
 // What every tool gets, what every tool returns, and the checks they share.
 
 import { BackendError, type VaultBackend } from "../backend/types.js";
+import type { ChangeLog } from "../change-log.js";
 import type { GateDecision, PathGate } from "../gate.js";
 import type { Logger } from "../log.js";
+import { ReadTracker } from "./read-tracker.js";
+
+/** What the write tools share for the life of the server. */
+export interface WriteState {
+	changeLog: ChangeLog;
+	/** What this session has read of each note. */
+	reads: ReadTracker;
+	/** Wait for Obsidian's next autosave, after a write was refused for unsaved typing. */
+	waitForAutosave: () => Promise<void>;
+	/** Whether a missing `view.dirty` has been logged yet (once per session). */
+	flagMissingLogged: boolean;
+}
+
+/**
+ * Obsidian saves within 2 s of the first unsaved keystroke, and every 2 s while the
+ * typing goes on (spike 09). Half a second more covers the save itself.
+ */
+export const AUTOSAVE_WAIT_MS = 2_500;
+
+export function newWriteState(
+	changeLog: ChangeLog,
+	waitForAutosave: () => Promise<void> = () => new Promise((resolve) => setTimeout(resolve, AUTOSAVE_WAIT_MS)),
+): WriteState {
+	return { changeLog, reads: new ReadTracker(), waitForAutosave, flagMissingLogged: false };
+}
 
 export interface ToolContext {
 	backend: VaultBackend;
 	gate: PathGate;
 	log: Logger;
+	writes: WriteState;
 }
 
 /**
@@ -69,7 +96,7 @@ export async function existingFolder(ctx: ToolContext, input: string): Promise<P
 	return decision;
 }
 
-export const isResult = (value: Passed | ToolResult): value is ToolResult => "blocks" in value;
+export const isResult = <T extends object>(value: T | ToolResult): value is ToolResult => "blocks" in value;
 
 /**
  * Run a tool and turn a failure into an error result. A `BackendError` already says
