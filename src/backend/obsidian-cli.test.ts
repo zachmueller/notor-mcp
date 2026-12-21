@@ -170,6 +170,19 @@ describe("ObsidianCliBackend: commands", () => {
 		expect(calls[0]).toEqual(["vault=my-vault", "search:context", "query=/needle/", "format=json"]);
 	});
 
+	it("keeps only what is below the folder by whole segments, however the CLI filters", async () => {
+		const hits = JSON.stringify([
+			{ file: "ai/A.md", matches: [{ line: 1, text: "needle" }] },
+			{ file: "ai-old/B.md", matches: [{ line: 1, text: "needle" }] },
+			{ file: "notes/ai/C.md", matches: [{ line: 1, text: "needle" }] },
+		]);
+		const searched = backendWith(sequence(answer(hits)));
+		expect((await searched.backend.search("needle", "ai")).map((h) => h.file)).toEqual(["ai/A.md"]);
+
+		const listed = backendWith(sequence(answer("ai\nai/sub\nai-old\n"), answer("ai/A.md\nai-old/B.md\nai/sub/C.md\n")));
+		expect(await listed.backend.list("ai")).toEqual({ folders: ["ai/sub"], files: ["ai/A.md", "ai/sub/C.md"] });
+	});
+
 	it("properties returns null for a note without frontmatter", async () => {
 		const { backend } = backendWith(sequence(answer("No frontmatter found.\n")));
 		expect(await backend.properties("ai/Note.md")).toBeNull();

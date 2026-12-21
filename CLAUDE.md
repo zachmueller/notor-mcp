@@ -15,6 +15,8 @@ and the note drift apart.
 - `npm run build`: compile `src/` to `dist/` (tsc, ESM, NodeNext)
 - `npm test`: vitest (`*.test.ts` next to the code)
 - `npm run typecheck`
+- `NOTOR_SMOKE_VAULT=<scratch> npm run smoke`: the built server against the real CLI
+  in a scratch vault (run `npm run build` first; see "Testing against Obsidian")
 
 ## Invariants (don't break these)
 
@@ -23,9 +25,12 @@ and the note drift apart.
 - **All vault access goes through the `VaultBackend` interface.** The Obsidian CLI
   implementation is the only real one. Gate, overlay, merge, and review logic are
   tested against the in-memory fake.
-- **Obsidian CLI errors are in-band:** `Error: …` on stdout with exit code 0. Never
-  trust the exit code. `eval` snippets return a JSON envelope `{ok, error}`, and any
-  output that isn't valid JSON counts as a failure.
+- **Obsidian CLI errors are in-band:** `Error: …` or a plain sentence on stdout, with
+  exit code 0. Never trust the exit code. There is one exception: when Obsidian is not
+  running, the client prints `The CLI is unable to find Obsidian. …` on **stderr** and
+  exits with code **1**, so the runner keeps stderr and the exit code for that case
+  only. `eval` snippets return a JSON envelope `{ok, error}`, and any output that isn't
+  valid JSON counts as a failure.
 - **Never wait on the CLI process exiting.** About 1 call in 400 prints its answer and
   then hangs, ignoring `SIGTERM`. Bound every call, kill with `SIGKILL`, and judge
   completeness from the output.
@@ -60,7 +65,10 @@ throwaway: port ideas from it, don't import it from `src/`.
 
 Experiments with `eval`, writes, and moves run against a **scratch test vault** opened
 in Obsidian (pass `vault=<scratch>`), never against the real vault. Automated tests
-use the fake backend and never need Obsidian.
+use the fake backend and never need Obsidian. The one test that does need it is
+`scripts/smoke-test.mjs`: it refuses to run without `NOTOR_SMOKE_VAULT`, keeps
+everything inside a `notor-mcp-spike/` folder of that vault, and deletes the folder
+when it is done.
 
 ## Public repo hygiene
 

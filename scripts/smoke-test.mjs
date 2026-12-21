@@ -1,0 +1,532 @@
+// Integration smoke test: the built server (dist/index.js), driven over stdio by the
+// MCP SDK client, against the real Obsidian CLI in a scratch vault.
+//
+// It needs Obsidian running with the scratch vault open, so it is not part of
+// `npm test`. Modelled on spikes/01-read-mcp/smoke-test.mjs.
+//
+//   npm run build
+//   NOTOR_SMOKE_VAULT=<scratch> npm run smoke
+//
+// Rules it keeps:
+// - There is no default vault. It refuses to run without NOTOR_SMOKE_VAULT, and it
+//   refuses a vault that is not open (calling a closed vault would make Obsidian open
+//   its window).
+// - Everything it creates is inside `notor-mcp-spike/` in that vault, plus temp folders
+//   under os.tmpdir(), and all of it is deleted at the end.
+// - The server under test is read-only. The only writes are the fixtures, written
+//   straight to the vault's folder, and the cleanup.
+//
+// The scratch vault may be on a case-sensitive volume. Path-case checks therefore also
+// go through folders that are symlinked in from os.tmpdir(), which is not.
+//
+// NOTOR_SMOKE_READS sets how many sequential read_note calls to make (default 600).
+// The CLI client hangs on about 1 call in 400, so a few of them should hit it.
+
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { runCli } from "../dist/backend/cli-runner.js";
+import { DEFAULT_OBSIDIAN_BIN } from "../dist/config.js";
+import { READ_PAGE_MAX_BYTES, SEARCH_LINE_MAX_CHARS } from "../dist/limits.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const SERVER = path.join(here, "..", "dist", "index.js");
+const BIN = process.env.OBSIDIAN_BIN ?? DEFAULT_OBSIDIAN_BIN;
+const SCRATCH = "notor-mcp-spike";
+const DIR = `${SCRATCH}/smoke`;
+const READS = Number(process.env.NOTOR_SMOKE_READS ?? 600);
+
+const vault = process.env.NOTOR_SMOKE_VAULT;
+if (!vault) {
+	console.error("Set NOTOR_SMOKE_VAULT to the name of a scratch vault that is open in Obsidian.");
+	process.exit(2);
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const j = JSON.stringify;
+/** Never print a home folder or a temp path. */
+const scrub = (s) =>
+	String(s).replaceAll(os.homedir(), "~").replace(/\/(private\/)?var\/folders\/[^\s'"]+/g, "<tmp>");
+
+const results = [];
+const check = (name, pass, detail = "") => {
+	results.push(pass);
+	console.log(`${pass ? "PASS" : "FAIL"}  ${name}${detail ? `\n      ${scrub(detail)}` : ""}`);
+};
+
+// ── Talking to Obsidian for setup and cleanup (not through the server) ────────────
+
+async function cli(args) {
+	const r = await runCli(BIN, [`vault=${vault}`, ...args], { timeoutMs: 15_000, settleMs: 1_000 });
+	return r.stdout;
+}
+
+/** Run test-only code in Obsidian and return its value. The last stdout line is the result. */
+async function evalValue(body, params = {}) {
+	const code =
+		`(async () => { const P = ${j(params)}; try { return JSON.stringify({ ok: true, value: await (async () => { ${body} })() ?? null }); }` +
+		` catch (e) { return JSON.stringify({ ok: false, error: String(e && e.message || e) }); } })()`;
+	const lines = (await cli(["eval", `code=${code}`])).trimEnd().split("\n");
+	const last = lines[lines.length - 1] ?? "";
+	if (!last.startsWith("=> ")) throw new Error("eval gave no result");
+	const envelope = JSON.parse(last.slice(3));
+	if (!envelope.ok) throw new Error(`eval failed: ${envelope.error}`);
+	return envelope.value;
+}
+
+async function waitFor(what, test, timeoutMs = 15_000) {
+	const start = Date.now();
+	for (;;) {
+		if (await test()) return;
+		if (Date.now() - start > timeoutMs) throw new Error(`Timed out waiting for ${what}`);
+		await sleep(150);
+	}
+}
+
+// ── Preconditions: the vault is known, open, and answering ────────────────────────
+
+const known = (await runCli(BIN, ["vaults", "verbose"], { timeoutMs: 10_000, settleMs: 1_000 })).stdout
+	.split("\n")
+	.map((line) => line.split("\t"))
+	.find(([name]) => name === vault);
+if (!known) {
+	console.error(`Obsidian does not list a vault named "${vault}" (or Obsidian is not running).`);
+	process.exit(2);
+}
+// Obsidian's own record of which vaults have a window. Not a documented file: it is
+// only used here to avoid calling a closed vault, which would open it.
+try {
+	const file = path.join(os.homedir(), "Library", "Application Support", "obsidian", "obsidian.json");
+	const entries = Object.values(JSON.parse(await fs.readFile(file, "utf8")).vaults ?? {});
+	const mine = entries.find((v) => path.basename(v.path ?? "") === vault);
+	if (mine && !mine.open) {
+		console.error(`The vault "${vault}" is not open in Obsidian. Open it first.`);
+		process.exit(2);
+	}
+} catch {
+	// No such file on this system: the call below is the check.
+}
+if ((await cli(["vault", "info=name"])).trim() !== vault) {
+	console.error(`The vault "${vault}" does not answer. Is it open in Obsidian, with the CLI enabled?`);
+	process.exit(2);
+}
+const root = (await cli(["vault", "info=path"])).trim();
+if (!path.isAbsolute(root)) throw new Error("could not get the vault's folder");
+
+// ── Fixtures ──────────────────────────────────────────────────────────────────────
+
+const big = Array.from({ length: 2000 }, (_, i) => `Line ${i + 1}: ${"some filler text ".repeat(4)}[[Alpha]]\n`).join("");
+const longLine = `${"lorem ipsum dolor sit amet ".repeat(40)}zebra-needle${" consectetur adipiscing".repeat(40)}`;
+const nfdName = "cafe\u0301 note"; // decomposed on disk
+
+const notes = {
+	"Alpha.md":
+		"---\ntitle: Alpha note\ntags: [one, two]\ncount: 3\n---\n# Alpha\n\n" +
+		"Links to [[Beta]], [[Hidden]], [[Linked Note]] and [[Missing Note]]. needle Needle in alpha\n",
+	"Beta.md": "# Beta\n\nBack to [[Alpha]]. needle in beta",
+	"Error line.md": "Error: this is the note's own text, not a CLI error\n",
+	"sub/Gamma.md": "# Gamma\n\n[[Alpha]] again\n",
+	"Big.md": big,
+	"Long.md": `${longLine}\nshort line\n`,
+	"Bom crlf.md": "\uFEFFline one\r\nline two",
+	[`${nfdName}.md`]: "decomposed name\n",
+	"approved/Plan.md": "plan\n",
+	// A sibling whose name starts like `sub`, to see that a folder filter is by segment.
+	"sub-other/Delta.md": "delta, again\n",
+	// A real U+FFFD character: valid UTF-8, unlike the damaged file written below.
+	"Real fffd.md": "a\uFFFDb\n",
+	"excluded/Hidden.md": "Hidden links to [[Alpha]]. needle in an excluded note\n",
+};
+
+const tmpBase = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "notor-mcp-smoke-")));
+const linkedExcluded = path.join(tmpBase, "linked-excluded");
+const linkedOpen = path.join(tmpBase, "linked-open");
+const configFile = path.join(tmpBase, "config.json");
+const emptyHome = path.join(tmpBase, "empty-home");
+
+async function writeFixtures() {
+	for (const [name, content] of Object.entries(notes)) {
+		const file = path.join(root, DIR, name);
+		await fs.mkdir(path.dirname(file), { recursive: true });
+		await fs.writeFile(file, content);
+	}
+	await fs.writeFile(path.join(root, DIR, "pic.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+	await fs.writeFile(path.join(root, DIR, "Bad utf8.md"), Buffer.from([0x61, 0xff, 0xfe, 0x62, 0x0a]));
+	await fs.mkdir(path.join(root, DIR, "empty"), { recursive: true });
+
+	// Two folders that live outside the vault, on the (case-insensitive) temp volume.
+	await fs.mkdir(linkedExcluded);
+	await fs.writeFile(path.join(linkedExcluded, "Linked Note.md"), "Linked links to [[Alpha]]. needle in a linked note\n");
+	await fs.mkdir(linkedOpen);
+	await fs.writeFile(path.join(linkedOpen, "Outside.md"), "outside the vault\n");
+	await fs.symlink(linkedExcluded, path.join(root, DIR, "linked-excluded"));
+	await fs.symlink(linkedOpen, path.join(root, DIR, "linked-open"));
+	await fs.mkdir(emptyHome);
+
+	const indexed = [
+		...Object.keys(notes).map((n) => `${DIR}/${n.normalize("NFC")}`),
+		`${DIR}/linked-excluded/Linked Note.md`,
+		`${DIR}/linked-open/Outside.md`,
+		`${DIR}/Bad utf8.md`,
+	];
+	await waitFor("the fixtures to be indexed", () =>
+		evalValue("return P.paths.every((p) => !!app.vault.getAbstractFileByPath(p));", { paths: indexed }),
+	);
+	await waitFor("the links to be resolved", () =>
+		evalValue(
+			"const r = app.metadataCache.resolvedLinks; return !!(r[P.a] && r[P.a][P.b] && r[P.h] && r[P.h][P.a] && r[P.l] && r[P.l][P.a] && r[P.big] && r[P.big][P.a]);",
+			{ a: `${DIR}/Alpha.md`, b: `${DIR}/Beta.md`, h: `${DIR}/excluded/Hidden.md`, l: `${DIR}/linked-excluded/Linked Note.md`, big: `${DIR}/Big.md` },
+		),
+	);
+}
+
+async function cleanup() {
+	// The links first, directly, so that nothing walks through them.
+	for (const link of ["linked-excluded", "linked-open"]) {
+		await fs.unlink(path.join(root, DIR, link)).catch(() => {});
+	}
+	await evalValue(
+		"const f = app.vault.getAbstractFileByPath(P.dir); if (f) await app.vault.delete(f, true); return null;",
+		{ dir: SCRATCH },
+	).catch((e) => console.error(`cleanup through Obsidian failed: ${e.message}`));
+	await sleep(300);
+	await fs.rm(path.join(root, SCRATCH), { recursive: true, force: true });
+	await fs.rm(tmpBase, { recursive: true, force: true });
+	const left = await fs.access(path.join(root, SCRATCH)).then(() => true, () => false);
+	check("the scratch folder is gone from the vault", !left);
+}
+
+// ── The server under test ─────────────────────────────────────────────────────────
+
+/** Start dist/index.js with a bare environment: it must not depend on PATH. */
+async function startServer(config, env = {}) {
+	const file = path.join(tmpBase, `config-${Math.random().toString(36).slice(2)}.json`);
+	await fs.writeFile(file, j(config));
+	const transport = new StdioClientTransport({
+		command: process.execPath,
+		args: [SERVER, "--config", file],
+		env: { PATH: "/nonexistent", HOME: os.homedir(), ...env },
+		stderr: "pipe",
+	});
+	const server = { stderr: "" };
+	transport.stderr?.on("data", (d) => { server.stderr += d; });
+	const client = new Client({ name: "notor-mcp-smoke-test", version: "0.0.0" });
+	await client.connect(transport);
+	server.client = client;
+	server.call = async (name, args) => {
+		const t0 = performance.now();
+		const r = await client.callTool({ name, arguments: args });
+		const blocks = r.content.map((c) => c.text);
+		return { blocks, text: blocks.join("\n"), isError: !!r.isError, ms: Math.round(performance.now() - t0) };
+	};
+	server.close = () => client.close().catch(() => {});
+	return server;
+}
+
+const baseConfig = {
+	vault,
+	obsidianBin: BIN,
+	autoApprovePaths: [`${DIR}/approved/`],
+	excludePaths: [`${DIR}/excluded/`, `${DIR}/Linked-Excluded`],
+};
+
+let server;
+const extra = [];
+try {
+	await writeFixtures();
+	server = await startServer(baseConfig);
+	const { call } = server;
+
+	const tools = (await server.client.listTools()).tools.map((t) => t.name).sort();
+	check(
+		"the server lists its six read tools",
+		j(tools) === j(["get_backlinks", "get_outlinks", "list_vault", "read_frontmatter", "read_note", "search_vault"]),
+		j(tools),
+	);
+
+	// ── read_note ────────────────────────────────────────────────────────────────
+	let r = await call("read_note", { path: `${DIR}/Alpha` });
+	check(
+		"read_note returns the note without frontmatter (extension optional)",
+		!r.isError && r.blocks.length === 1 && r.text === notes["Alpha.md"].slice(notes["Alpha.md"].indexOf("# Alpha")),
+		`${r.ms} ms`,
+	);
+
+	r = await call("read_note", { path: `${DIR}/Alpha.md`, include_frontmatter: true });
+	check("read_note with include_frontmatter returns the file exactly", r.text === notes["Alpha.md"]);
+
+	r = await call("read_note", { path: `${DIR}/Beta` });
+	check("read_note does NOT add a final newline to a note that has none", r.text === notes["Beta.md"], j(r.text.slice(-20)));
+
+	r = await call("read_note", { path: `${DIR}/Bom crlf`, include_frontmatter: true });
+	check("read_note keeps a BOM and CRLF line endings", r.blocks[0] === notes["Bom crlf.md"], j(r.blocks[0]));
+
+	r = await call("read_note", { path: `${DIR}/Error line` });
+	check("a note whose text starts with 'Error:' is returned as content", !r.isError && r.text === notes["Error line.md"]);
+
+	r = await call("read_note", { path: `${DIR}/Missing` });
+	check("read_note on a missing note is an error result", r.isError && r.text === `Note not found: ${DIR}/Missing.md`, j(r.text));
+
+	r = await call("read_note", { path: `${DIR.toUpperCase()}/ALPHA.MD`, include_frontmatter: true });
+	check(
+		"read_note finds a note whose path was given in another case, and says which note it read",
+		!r.isError && r.blocks[0] === notes["Alpha.md"] && r.blocks[1]?.includes(`${DIR}/Alpha.md`),
+		j(r.blocks[1]),
+	);
+
+	r = await call("read_note", { path: "Gamma" });
+	check("read_note resolves a bare name like a wikilink", !r.isError && r.blocks[0] === notes["sub/Gamma.md"] && r.blocks[1]?.includes(`${DIR}/sub/Gamma.md`), j(r.blocks[1]));
+
+	const nfc = await call("read_note", { path: `${DIR}/${nfdName.normalize("NFC")}` });
+	const nfd = await call("read_note", { path: `${DIR}/${nfdName}` });
+	check(
+		"read_note reads a note with a decomposed (NFD) name, asked for in either form",
+		nfc.blocks[0] === "decomposed name\n" && nfd.blocks[0] === "decomposed name\n",
+		j([nfc.text, nfd.text]),
+	);
+
+	const bad = await call("read_note", { path: `${DIR}/Bad utf8` });
+	const real = await call("read_note", { path: `${DIR}/Real fffd` });
+	check(
+		"read_note warns about a note that is not valid UTF-8, and not about a note with a real U+FFFD",
+		bad.blocks[0] === "a\uFFFD\uFFFDb\n" && /not valid UTF-8/.test(bad.blocks[1] ?? "") && j(real.blocks) === j(["a\uFFFDb\n"]),
+		j([bad.blocks, real.blocks]),
+	);
+
+	// Paging: a 150 KB note comes back in parts that join to the note.
+	{
+		let offset;
+		let joined = "";
+		let pages = 0;
+		let largest = 0;
+		let ok = true;
+		for (;;) {
+			const page = await call("read_note", { path: `${DIR}/Big.md`, ...(offset ? { offset } : {}) });
+			if (page.isError || page.blocks.length !== 2) { ok = false; break; }
+			largest = Math.max(largest, Buffer.byteLength(page.blocks[0]));
+			joined += page.blocks[0];
+			pages++;
+			const next = /Continue with offset=(\d+)\./.exec(page.blocks[1]);
+			if (!next) break;
+			offset = Number(next[1]);
+			if (pages > 100) { ok = false; break; }
+		}
+		check(
+			`read_note pages a ${Math.round(big.length / 1000)} KB note: every part under the limit, and the parts join to the note`,
+			ok && joined === big && largest <= READ_PAGE_MAX_BYTES && pages > 1,
+			`${pages} parts, largest ${largest} bytes (limit ${READ_PAGE_MAX_BYTES})`,
+		);
+	}
+
+	r = await call("read_note", { path: `${DIR}/Big.md`, offset: 1999, limit: 5 });
+	check(
+		"read_note honours offset and limit",
+		r.blocks[0] === big.split("\n").slice(1998, 2000).map((l) => `${l}\n`).join("") && /Lines 1999 to 2000 of 2000/.test(r.blocks[1] ?? ""),
+		j(r.blocks[1]),
+	);
+
+	// ── The gate, through read_note ──────────────────────────────────────────────
+	r = await call("read_note", { path: `${DIR}/excluded/Hidden.md` });
+	check(
+		"an excluded note is refused, with its real location",
+		r.isError && r.text.includes(path.join(root, DIR, "excluded/Hidden.md")) && !r.text.includes("needle"),
+		r.text,
+	);
+
+	r = await call("read_note", { path: `${DIR}/LINKED-EXCLUDED/linked note` });
+	check(
+		"an excluded note under a symlinked folder, asked for in another case, is refused with the real file outside the vault",
+		r.isError && r.text.includes(path.join(linkedExcluded, "Linked Note.md")) && !r.text.includes("needle"),
+		r.text,
+	);
+
+	r = await call("read_note", { path: "Hidden" });
+	check("an excluded note asked for by name is refused too", r.isError && r.text.includes("excludePaths"), r.text);
+
+	r = await call("read_note", { path: `${DIR}/Linked-Open/OUTSIDE` });
+	check(
+		"a note under a symlink that is not excluded is refused as outside the vault, with a hint",
+		r.isError && r.text.includes(path.join(linkedOpen, "Outside.md")) && r.text.includes("excludePaths") && !r.text.includes("outside the vault\n"),
+		r.text,
+	);
+
+	const refusals = [
+		["an absolute path", path.join(root, DIR, "Alpha.md"), `use "${DIR}/Alpha.md"`],
+		["a path with ..", `${DIR}/../${DIR}/Alpha.md`, '".."'],
+		["a dot-prefixed segment", ".obsidian/app.json", "starts with a dot"],
+		["a file that is not Markdown", `${DIR}/pic.png`, "not a Markdown note"],
+	];
+	for (const [what, input, expected] of refusals) {
+		r = await call("read_note", { path: input });
+		check(`read_note refuses ${what}`, r.isError && r.text.includes(expected), r.text);
+	}
+
+	// ── search_vault ─────────────────────────────────────────────────────────────
+	r = await call("search_vault", { query: "needle", path: DIR });
+	check(
+		"search_vault finds the visible notes, each line once, and hides excluded ones",
+		!r.isError && r.text.includes(`${DIR}/Alpha.md (2 matches)`) && r.text.includes(`${DIR}/Beta.md (1 match)`) &&
+			r.text.includes(`${DIR}/Long.md`) && !r.text.includes("excluded/") && !r.text.includes("needle in a") &&
+			(r.text.match(/needle Needle in alpha/g) ?? []).length === 1,
+		r.text.slice(0, 400),
+	);
+	const longHit = r.text.split("\n").find((l) => l.includes("zebra-needle")) ?? "";
+	check(
+		"search_vault cuts a long line to a window around the match",
+		longHit.length > 0 && longHit.length <= SEARCH_LINE_MAX_CHARS + 12 && longHit.includes("…"),
+		`${longHit.length} chars, from a line of ${longLine.length}`,
+	);
+
+	r = await call("search_vault", { query: "back to \\[\\[alph.\\]\\]", path: DIR });
+	check("search_vault takes a regular expression and ignores case", !r.isError && r.text.startsWith("1 match in 1 file.") && r.text.includes("Beta.md"), r.text);
+
+	r = await call("search_vault", { query: "a/b|needle in beta", path: DIR });
+	check("search_vault escapes a slash in the pattern", !r.isError && r.text.includes("Beta.md"), r.text);
+
+	r = await call("search_vault", { query: "again", path: `${DIR}/sub` });
+	check(
+		"search_vault in a folder does not reach a sibling folder whose name starts the same way",
+		!r.isError && r.text.includes(`${DIR}/sub/Gamma.md`) && !r.text.includes("sub-other"),
+		r.text,
+	);
+
+	r = await call("search_vault", { query: "zzzqqqxxx", path: DIR });
+	check("search_vault with no hits says so", !r.isError && r.text === "No matches found.", j(r.text));
+
+	r = await call("search_vault", { query: "needle in an excluded note" });
+	check("search_vault across the vault does not report a match in an excluded note", !r.isError && r.text === "No matches found.", j(r.text));
+
+	r = await call("search_vault", { query: "fo(", path: DIR });
+	check("search_vault reports an invalid pattern", r.isError && r.text.includes("Invalid search pattern"), r.text);
+
+	r = await call("search_vault", { query: "needle", path: `${DIR}/excluded` });
+	check("search_vault refuses to search inside an excluded folder", r.isError && r.text.includes("excludePaths"), r.text);
+
+	// ── list_vault ───────────────────────────────────────────────────────────────
+	r = await call("list_vault", { path: DIR, limit: 100 });
+	const expectedList = [
+		`${DIR}/approved/`, `${DIR}/empty/`, `${DIR}/linked-open/`, `${DIR}/sub/`, `${DIR}/sub-other/`,
+		`${DIR}/Alpha.md`, `${DIR}/Bad utf8.md`, `${DIR}/Beta.md`, `${DIR}/Big.md`, `${DIR}/Bom crlf.md`,
+		`${DIR}/${nfdName.normalize("NFC")}.md`, `${DIR}/Error line.md`, `${DIR}/Long.md`, `${DIR}/pic.png`,
+		`${DIR}/Real fffd.md`,
+	];
+	check("list_vault lists direct children, folders first, without the excluded folders", r.text === expectedList.join("\n"), j(r.text));
+
+	r = await call("list_vault", { path: DIR, recursive: true, limit: 100 });
+	check(
+		"list_vault recursive includes nested notes and still no excluded paths",
+		r.text.includes(`${DIR}/sub/Gamma.md`) && r.text.includes(`${DIR}/approved/Plan.md`) && !r.text.includes("Hidden") && !r.text.includes("Linked Note"),
+		j(r.text),
+	);
+
+	r = await call("list_vault", { path: `${DIR}/empty` });
+	const missing = await call("list_vault", { path: `${DIR}/nope` });
+	check(
+		"list_vault tells an empty folder from a missing one",
+		!r.isError && r.text === `${DIR}/empty/ is empty.` && missing.isError && missing.text === `Folder not found: ${DIR}/nope`,
+		j([r.text, missing.text]),
+	);
+
+	r = await call("list_vault", { path: `${DIR}/SUB/`, recursive: true });
+	check(
+		"list_vault takes a folder in another case, and does not reach a sibling whose name starts the same way",
+		r.text === `${DIR}/sub/Gamma.md`,
+		j(r.text),
+	);
+
+	r = await call("list_vault", { path: `${DIR}/excluded` });
+	check("list_vault refuses an excluded folder", r.isError && r.text.includes("excludePaths"), r.text);
+
+	r = await call("list_vault", { path: DIR, limit: 3 });
+	check("list_vault caps the list and says how to continue", r.text.endsWith("(12 more not shown. Continue with offset=3.)"), j(r.text));
+
+	// ── read_frontmatter, get_backlinks, get_outlinks ────────────────────────────
+	r = await call("read_frontmatter", { path: `${DIR}/Alpha` });
+	check("read_frontmatter returns the properties as JSON", j(JSON.parse(r.text)) === j({ title: "Alpha note", tags: ["one", "two"], count: 3 }), r.text);
+
+	r = await call("read_frontmatter", { path: `${DIR}/Beta` });
+	check("read_frontmatter on a note without frontmatter returns {}", r.text === "{}", j(r.text));
+
+	r = await call("get_backlinks", { path: `${DIR}/Alpha.md` });
+	check(
+		"get_backlinks lists linking notes without the excluded sources",
+		r.text === [`${DIR}/Beta.md`, `${DIR}/Big.md`, `${DIR}/sub/Gamma.md`].join("\n"),
+		j(r.text),
+	);
+
+	r = await call("get_backlinks", { path: `${DIR}/Alpha.md`, limit: 1 });
+	check("get_backlinks honours its limit", r.text === `${DIR}/Beta.md\n(2 more not shown)`, j(r.text));
+
+	r = await call("get_backlinks", { path: `${DIR}/Error line.md` });
+	check("get_backlinks with none returns (none)", r.text === "(none)", j(r.text));
+
+	r = await call("get_outlinks", { path: `${DIR}/Alpha` });
+	check(
+		"get_outlinks lists resolved and unresolved links and marks links into excluded folders",
+		r.text ===
+			`Resolved:\n${DIR}/Beta.md\n${DIR}/excluded/Hidden.md (excluded: true)\n${DIR}/linked-excluded/Linked Note.md (excluded: true)\n\nUnresolved:\nMissing Note`,
+		j(r.text),
+	);
+
+	// ── Many calls in a row: the hang must be survived every time ────────────────
+	{
+		const times = [];
+		let wrong = 0;
+		for (let i = 0; i < READS; i++) {
+			const one = await call("read_note", { path: `${DIR}/Beta` });
+			if (one.isError || one.text !== notes["Beta.md"]) wrong++;
+			times.push(one.ms);
+		}
+		times.sort((a, b) => a - b);
+		const recovered = (server.stderr.match(/did not exit/g) ?? []).length;
+		check(
+			`${READS} sequential read_note calls all return the right content`,
+			wrong === 0,
+			`ms median=${times[READS >> 1]} p99=${times[Math.floor(READS * 0.99)]} max=${times[READS - 1]} (two CLI calls each); hung CLI clients killed and recovered: ${recovered}`,
+		);
+	}
+
+	const leftover = (await fs.readdir(os.tmpdir())).filter((n) => /^notor-mcp-[0-9a-f]{16}\./.test(n));
+	check("no temp files are left in os.tmpdir()", leftover.length === 0, `${leftover.length} left`);
+
+	await waitFor("the startup check to be logged", async () => /startup check:/.test(server.stderr), 15_000).catch(() => {});
+	check(
+		"the server started cleanly and its startup check says ready",
+		/serving vault/.test(server.stderr) && /startup check: ready/.test(server.stderr),
+		j(server.stderr.trim().split("\n").filter((l) => !/did not exit/.test(l)).slice(-3).join(" | ")),
+	);
+
+	// ── What a tool says when Obsidian cannot serve the vault ────────────────────
+	const unknown = await startServer({ ...baseConfig, vault: "notor-mcp-no-such-vault" });
+	extra.push(unknown);
+	r = await unknown.call("list_vault", {});
+	check("with an unknown vault name, a tool says so and names the config key", r.isError && /does not know a vault named "notor-mcp-no-such-vault"/.test(r.text), r.text);
+	await waitFor("its startup check", async () => /startup check:/.test(unknown.stderr), 15_000).catch(() => {});
+	check("...and so does its startup check", /startup check: vault-unknown/.test(unknown.stderr), j(unknown.stderr.trim().split("\n").slice(-1)[0]));
+
+	const noBin = await startServer({ ...baseConfig, obsidianBin: path.join(tmpBase, "no-such-cli") });
+	extra.push(noBin);
+	r = await noBin.call("read_note", { path: `${DIR}/Alpha` });
+	check("with a wrong obsidianBin, a tool says the CLI cannot be run", r.isError && /Cannot run the Obsidian CLI/.test(r.text) && /obsidianBin/.test(r.text), r.text);
+
+	// The CLI client only ever looks at `$HOME/.obsidian-cli.sock`. With HOME pointed at
+	// an empty folder it finds no socket, which is what it finds when Obsidian is quit:
+	// stderr and exit code 1, for real, without quitting anything.
+	const noSocket = await startServer(baseConfig, { HOME: emptyHome });
+	extra.push(noSocket);
+	r = await noSocket.call("read_note", { path: `${DIR}/Alpha` });
+	check("when the CLI client cannot find Obsidian (stderr, exit code 1), a tool says Obsidian is not running", r.isError && /Obsidian is not running/.test(r.text), r.text);
+	r = await noSocket.call("search_vault", { query: "needle" });
+	check("...on every tool, not only the first call", r.isError && /Obsidian is not running/.test(r.text), r.text);
+} finally {
+	await server?.close();
+	for (const s of extra) await s.close();
+	await cleanup();
+}
+
+const failed = results.filter((p) => !p).length;
+console.log(`\n${results.length - failed}/${results.length} passed`);
+process.exitCode = failed ? 1 : 0;

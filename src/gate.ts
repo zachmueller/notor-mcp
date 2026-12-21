@@ -136,7 +136,7 @@ export class PathGate {
 				`"${canonical}" is under "${prefix.display}", which notor-mcp is configured to leave alone (excludePaths).` +
 				(realPath === null
 					? ""
-					: ` The file is at ${realPath}: read it there with the built-in Read tool if you need it.`),
+					: ` Its real location is ${realPath}: read it there with the built-in Read tool if you need it.`),
 		});
 
 		const byPath = matchPrefix(canonical, this.config.excludePaths);

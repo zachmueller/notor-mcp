@@ -54,6 +54,13 @@ interface Envelope {
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
+ * Is a path below a folder, by whole segments? The CLI's `folder=` and `path=` filters
+ * are applied again here, so that a folder never brings in a sibling whose name only
+ * starts the same way (`ai` and `ai-old`), however the CLI matches them.
+ */
+const below = (folder: string) => (p: string) => folder === "" || p.startsWith(`${folder}/`);
+
+/**
  * Escape a regular expression for Obsidian's `/…/` query form: a `/` that is not
  * already escaped would end the pattern early.
  */
@@ -263,14 +270,16 @@ export class ObsidianCliBackend implements VaultBackend {
 		const folders = await this.command(["folders", ...scope], true, (out, r) => parseFolders(out, r, folder));
 		if (folders === null) return null;
 		const files = await this.command(["files", ...scope], false, parseFiles);
-		return { folders, files };
+		return { folders: folders.filter(below(folder)), files: files.filter(below(folder)) };
 	}
 
-	search(pattern: string, folder: string): Promise<SearchHit[]> {
+	async search(pattern: string, folder: string): Promise<SearchHit[]> {
 		// No `limit=`: the CLI's limit counts files before `excludePaths` is applied.
 		const args = ["search:context", `query=${toRegexQuery(pattern)}`, "format=json"];
 		if (folder !== "") args.push(`path=${folder}`);
-		return this.command(args, true, parseSearch);
+		const hits = await this.command(args, true, parseSearch);
+		const inFolder = below(folder);
+		return hits.filter((hit) => inFolder(hit.file));
 	}
 
 	properties(vaultPath: string): Promise<Record<string, unknown> | null> {
