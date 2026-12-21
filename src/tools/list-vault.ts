@@ -1,15 +1,17 @@
-// list_vault. Name, description and the parameters it has follow Notor
-// (src/extensions/builtin-tool-scaffolds/list-vault.ts).
+// list_vault. Name, description and parameters follow Notor
+// (src/extensions/builtin-tool-scaffolds/list-vault.ts), including its default order:
+// last modified first.
 //
-// Backed by the CLI's `files` and `folders`, which return paths and nothing else. So
-// Notor's `sort_by` (its default is last modified), `modified_after` and
-// `modified_before` are not offered, and items carry no size or date. The order is
-// folders first, then files, each alphabetical.
+// Backed by a fixed `eval` that returns every folder and file below the folder, with
+// each file's modified time and size. The result is text, one item per line, not
+// Notor's JSON: a folder as `path/`, a file as `path  (modified, size)`.
 
 import { z } from "zod";
+import type { FileEntry } from "../backend/types.js";
 import { LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT } from "../limits.js";
 import { fold, parentOf } from "../paths.js";
 import { clamp, existingFolder, fail, isResult, ok, type ToolContext, type ToolResult } from "./context.js";
+import { isoTime, parseTimeBounds, withinBounds } from "./time-bound.js";
 
 export const name = "list_vault";
 export const description = "List the folder and note structure of the vault or a subdirectory.";
@@ -19,6 +21,20 @@ export const inputSchema = {
 	recursive: z.boolean().default(false).describe("Whether to list contents recursively."),
 	limit: z.number().default(LIST_DEFAULT_LIMIT).describe("Maximum number of items to return."),
 	offset: z.number().default(0).describe("Number of items to skip for pagination."),
+	sort_by: z
+		.enum(["last_modified", "alphabetical"])
+		.default("last_modified")
+		.describe("Sort order: 'last_modified' or 'alphabetical'."),
+	modified_after: z
+		.string()
+		.default("")
+		.describe(
+			"Only include files modified after this time. Accepts ISO 8601 (e.g. '2026-05-01T00:00:00Z') or relative duration (e.g. '7d', '24h', '2h30m').",
+		),
+	modified_before: z
+		.string()
+		.default("")
+		.describe("Only include files modified before this time. Accepts ISO 8601 or relative duration (e.g. '30d', '12h')."),
 };
 
 export interface ListVaultArgs {
@@ -26,6 +42,9 @@ export interface ListVaultArgs {
 	recursive?: boolean | undefined;
 	limit?: number | undefined;
 	offset?: number | undefined;
+	sort_by?: "last_modified" | "alphabetical" | undefined;
+	modified_after?: string | undefined;
+	modified_before?: string | undefined;
 }
 
 const byName = (a: string, b: string) => {
@@ -34,9 +53,13 @@ const byName = (a: string, b: string) => {
 	return fa < fb ? -1 : fa > fb ? 1 : 0;
 };
 
-export async function run(ctx: ToolContext, args: ListVaultArgs): Promise<ToolResult> {
+const fileLine = (file: FileEntry) => `${file.path}  (${isoTime(file.mtime)}, ${file.size} bytes)`;
+
+export async function run(ctx: ToolContext, args: ListVaultArgs, now: number = Date.now()): Promise<ToolResult> {
 	const limit = clamp(args.limit, LIST_DEFAULT_LIMIT, 1, LIST_MAX_LIMIT);
 	const offset = clamp(args.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+	const bounds = parseTimeBounds(args.modified_after, args.modified_before, now);
+	if (typeof bounds === "string") return fail(bounds);
 
 	const folder = await existingFolder(ctx, args.path ?? "");
 	if (isResult(folder)) return folder;
@@ -44,15 +67,24 @@ export async function run(ctx: ToolContext, args: ListVaultArgs): Promise<ToolRe
 	const listing = await ctx.backend.list(folder.path);
 	if (listing === null) return fail(`Folder not found: ${folder.path}`);
 
-	// The CLI lists everything below the folder. Keep direct children unless asked.
+	// The backend lists everything below the folder. Keep direct children unless asked.
 	const wanted = (p: string) => (args.recursive || parentOf(p) === folder.path) && !ctx.gate.isExcluded(p);
-	const items = [
-		...listing.folders.filter(wanted).sort(byName).map((p) => `${p}/`),
-		...listing.files.filter(wanted).sort(byName),
-	];
+	// As in Notor, a date filter applies to files. Folders have no date and stay.
+	const folders = listing.folders.filter(wanted).sort(byName);
+	const files = listing.files.filter((file) => wanted(file.path) && withinBounds(file.mtime, bounds));
+
+	// last_modified: newest first, then the folders. alphabetical: folders first.
+	const items =
+		args.sort_by === "alphabetical"
+			? [...folders.map((p) => `${p}/`), ...files.sort((a, b) => byName(a.path, b.path)).map(fileLine)]
+			: [
+					...files.sort((a, b) => b.mtime - a.mtime || byName(a.path, b.path)).map(fileLine),
+					...folders.map((p) => `${p}/`),
+				];
 
 	const where = folder.path === "" ? "The vault root" : `${folder.path}/`;
-	if (items.length === 0) return ok(`${where} is empty.`);
+	const filtered = bounds.after !== null || bounds.before !== null;
+	if (items.length === 0) return ok(filtered ? `${where} has nothing modified in that time.` : `${where} is empty.`);
 	const page = items.slice(offset, offset + limit);
 	if (page.length === 0) return ok(`${where} has ${items.length} items. offset=${offset} is past the last one.`);
 	const rest = items.length - offset - page.length;

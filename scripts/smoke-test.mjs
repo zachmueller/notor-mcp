@@ -51,6 +51,9 @@ const j = JSON.stringify;
 const scrub = (s) =>
 	String(s).replaceAll(os.homedir(), "~").replace(/\/(private\/)?var\/folders\/[^\s'"]+/g, "<tmp>");
 
+/** The paths of a list_vault result, without each file's date and size. */
+const paths = (text) => text.split("\n").map((line) => line.replace(/ {2}\(.*\)$/, ""));
+
 const results = [];
 const check = (name, pass, detail = "") => {
 	results.push(pass);
@@ -147,11 +150,15 @@ const linkedOpen = path.join(tmpBase, "linked-open");
 const configFile = path.join(tmpBase, "config.json");
 const emptyHome = path.join(tmpBase, "empty-home");
 
+/** Notes that get a modified time in the past, to check sorting and filtering by date. */
+const aged = { "Alpha.md": Date.UTC(2020, 0, 1), "Beta.md": Date.UTC(2021, 5, 1) };
+
 async function writeFixtures() {
 	for (const [name, content] of Object.entries(notes)) {
 		const file = path.join(root, DIR, name);
 		await fs.mkdir(path.dirname(file), { recursive: true });
 		await fs.writeFile(file, content);
+		if (aged[name]) await fs.utimes(file, new Date(aged[name]), new Date(aged[name]));
 	}
 	await fs.writeFile(path.join(root, DIR, "pic.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 	await fs.writeFile(path.join(root, DIR, "Bad utf8.md"), Buffer.from([0x61, 0xff, 0xfe, 0x62, 0x0a]));
@@ -174,6 +181,12 @@ async function writeFixtures() {
 	];
 	await waitFor("the fixtures to be indexed", () =>
 		evalValue("return P.paths.every((p) => !!app.vault.getAbstractFileByPath(p));", { paths: indexed }),
+	);
+	await waitFor("the index to have the modified times", () =>
+		evalValue(
+			"return Object.entries(P.aged).every(([name, time]) => app.vault.getAbstractFileByPath(P.dir + '/' + name).stat.mtime === time);",
+			{ aged, dir: DIR },
+		),
 	);
 	await waitFor("the links to be resolved", () =>
 		evalValue(
@@ -393,6 +406,15 @@ try {
 		r.text,
 	);
 
+	r = await call("search_vault", { query: "needle", path: DIR, sort_by: "modified", modified_before: "2021-12-31T00:00:00Z" });
+	check(
+		"search_vault sorts and filters by modified time and shows each file's time",
+		!r.isError && r.text.startsWith("3 matches in 2 files.") &&
+			r.text.indexOf(`${DIR}/Beta.md (1 match, modified 2021-06-01T00:00:00Z)`) > 0 &&
+			r.text.indexOf(`${DIR}/Beta.md (`) < r.text.indexOf(`${DIR}/Alpha.md (2 matches, modified 2020-01-01T00:00:00Z)`),
+		r.text,
+	);
+
 	r = await call("search_vault", { query: "zzzqqqxxx", path: DIR });
 	check("search_vault with no hits says so", !r.isError && r.text === "No matches found.", j(r.text));
 
@@ -406,14 +428,41 @@ try {
 	check("search_vault refuses to search inside an excluded folder", r.isError && r.text.includes("excludePaths"), r.text);
 
 	// ── list_vault ───────────────────────────────────────────────────────────────
-	r = await call("list_vault", { path: DIR, limit: 100 });
+	r = await call("list_vault", { path: DIR, limit: 100, sort_by: "alphabetical" });
 	const expectedList = [
 		`${DIR}/approved/`, `${DIR}/empty/`, `${DIR}/linked-open/`, `${DIR}/sub/`, `${DIR}/sub-other/`,
 		`${DIR}/Alpha.md`, `${DIR}/Bad utf8.md`, `${DIR}/Beta.md`, `${DIR}/Big.md`, `${DIR}/Bom crlf.md`,
 		`${DIR}/${nfdName.normalize("NFC")}.md`, `${DIR}/Error line.md`, `${DIR}/Long.md`, `${DIR}/pic.png`,
 		`${DIR}/Real fffd.md`,
 	];
-	check("list_vault lists direct children, folders first, without the excluded folders", r.text === expectedList.join("\n"), j(r.text));
+	check(
+		"list_vault (alphabetical) lists direct children, folders first, without the excluded folders",
+		j(paths(r.text)) === j(expectedList),
+		j(r.text),
+	);
+
+	r = await call("list_vault", { path: DIR, limit: 100 });
+	const lines = r.text.split("\n");
+	const size = (name) => Buffer.byteLength(notes[name]);
+	check(
+		"list_vault by default lists the newest file first and folders last, with each file's date and size",
+		j(lines.slice(-7)) ===
+			j([
+				`${DIR}/Beta.md  (2021-06-01T00:00:00Z, ${size("Beta.md")} bytes)`,
+				`${DIR}/Alpha.md  (2020-01-01T00:00:00Z, ${size("Alpha.md")} bytes)`,
+				`${DIR}/approved/`, `${DIR}/empty/`, `${DIR}/linked-open/`, `${DIR}/sub/`, `${DIR}/sub-other/`,
+			]) && lines.length === expectedList.length,
+		j(lines.slice(-7)),
+	);
+
+	r = await call("list_vault", { path: DIR, modified_before: "2020-12-31T00:00:00Z" });
+	const recent = await call("list_vault", { path: DIR, recursive: true, modified_after: "1h", limit: 100 });
+	check(
+		"list_vault filters files by modified time, with an ISO time and with a duration",
+		j(paths(r.text).filter((p) => !p.endsWith("/"))) === j([`${DIR}/Alpha.md`]) &&
+			recent.text.includes(`${DIR}/sub/Gamma.md`) && !recent.text.includes("Alpha.md") && !recent.text.includes("Beta.md"),
+		j([r.text, recent.text.slice(0, 200)]),
+	);
 
 	r = await call("list_vault", { path: DIR, recursive: true, limit: 100 });
 	check(
@@ -433,7 +482,7 @@ try {
 	r = await call("list_vault", { path: `${DIR}/SUB/`, recursive: true });
 	check(
 		"list_vault takes a folder in another case, and does not reach a sibling whose name starts the same way",
-		r.text === `${DIR}/sub/Gamma.md`,
+		j(paths(r.text)) === j([`${DIR}/sub/Gamma.md`]),
 		j(r.text),
 	);
 

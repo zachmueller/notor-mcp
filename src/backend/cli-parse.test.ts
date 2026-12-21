@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-	classifyResult, parseBacklinks, parseFiles, parseFolders, parseProperties, parseSearch, parseVaultInfo,
-} from "./cli-parse.js";
+import { classifyResult, parseBacklinks, parseProperties, parseSearch, parseVaultInfo } from "./cli-parse.js";
 import type { CliResult } from "./cli-runner.js";
 import { BackendError, type BackendErrorKind } from "./types.js";
 
@@ -21,7 +19,7 @@ const kindOf = (fn: () => unknown): BackendErrorKind | "no error" => {
 };
 
 const classify = (result: CliResult, alwaysPrints = true) =>
-	classifyResult(result, { command: "files", vault: "my-vault", alwaysPrints });
+	classifyResult(result, { command: "backlinks", vault: "my-vault", alwaysPrints });
 
 describe("classifyResult: answers any command can get", () => {
 	it("returns stdout when the call got through", () => {
@@ -56,7 +54,7 @@ describe("classifyResult: answers any command can get", () => {
 	});
 
 	it("reads 'Command … not found' as a vault that is still loading", () => {
-		expect(kindOf(() => classify(out('Error: Command "files" not found. Did you mean: file?\n')))).toBe("vault-loading");
+		expect(kindOf(() => classify(out('Error: Command "backlinks" not found. Did you mean: backlink?\n')))).toBe("vault-loading");
 		expect(kindOf(() => classify(out('Error: Command "vault" not found. Did you mean: daily?\n')))).toBe("vault-loading");
 		expect(kindOf(() => classify(out('Error: Command "eval" not found. It may require a plugin to be enabled.\n')))).toBe("vault-loading");
 	});
@@ -95,55 +93,6 @@ describe("parseVaultInfo", () => {
 	it("rejects an error line and more than one line", () => {
 		expect(kindOf(() => parseVaultInfo("Error: something went wrong\n"))).toBe("cli-error");
 		expect(kindOf(() => parseVaultInfo("name\tmy-vault\npath\t/x\n"))).toBe("unexpected-output");
-	});
-});
-
-describe("parseFiles", () => {
-	it("splits the listing into paths", () => {
-		expect(parseFiles("ai/A.md\nai/sub/B.md\nimg/pic.png\n", { killed: "no" })).toEqual([
-			"ai/A.md", "ai/sub/B.md", "img/pic.png",
-		]);
-	});
-
-	it("takes no output as no files: an empty folder and a missing one both print nothing", () => {
-		expect(parseFiles("", { killed: "no" })).toEqual([]);
-	});
-
-	it("rejects a listing that was cut short", () => {
-		expect(kindOf(() => parseFiles("ai/A.md\nai/su", { killed: "timeout" }))).toBe("timeout");
-		expect(kindOf(() => parseFiles("ai/A.md\nai/su", { killed: "settled" }))).toBe("timeout");
-		expect(kindOf(() => parseFiles("ai/A.md\n", { killed: "timeout" }))).toBe("timeout");
-	});
-
-	it("accepts a complete listing from a client that hung afterwards", () => {
-		expect(parseFiles("ai/A.md\n", { killed: "settled" })).toEqual(["ai/A.md"]);
-	});
-
-	it("reports an error line", () => {
-		expect(kindOf(() => parseFiles("Error: something went wrong\n", { killed: "no" }))).toBe("cli-error");
-	});
-
-	it("keeps a file whose name starts with 'Error: ' when it is not the only line", () => {
-		expect(parseFiles("ai/A.md\nError: odd name.md\n", { killed: "no" })).toEqual(["ai/A.md", "Error: odd name.md"]);
-	});
-});
-
-describe("parseFolders", () => {
-	it("leaves out the folder itself", () => {
-		expect(parseFolders("ai\nai/sub\nai/sub/deep\n", { killed: "no" }, "ai")).toEqual(["ai/sub", "ai/sub/deep"]);
-		expect(parseFolders("ai/sub\n", { killed: "no" }, "ai/sub")).toEqual([]);
-	});
-
-	it("leaves out the root entry", () => {
-		expect(parseFolders("/\nai\nai/sub\n", { killed: "no" }, "")).toEqual(["ai", "ai/sub"]);
-	});
-
-	it("returns null for a folder that does not exist", () => {
-		expect(parseFolders('Error: Folder "ai/nope" not found.\n', { killed: "no" }, "ai/nope")).toBeNull();
-	});
-
-	it("reports any other error", () => {
-		expect(kindOf(() => parseFolders("Error: something went wrong\n", { killed: "no" }, "ai"))).toBe("cli-error");
 	});
 });
 

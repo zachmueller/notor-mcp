@@ -143,46 +143,6 @@ export function parseVaultInfo(stdout: string): string {
 }
 
 /**
- * A listing with one path per line (`files`, `folders`).
- *
- * A complete listing ends in a newline, so one that does not was cut short. A listing
- * of exactly one entry whose name starts with `Error: ` is read as an error. That
- * cannot be told apart from the CLI's own error line, and it fails safe.
- */
-function parseLines(stdout: string, result: Pick<CliResult, "killed">, command: string): string[] {
-	throwOnErrorLine(stdout, command);
-	if (stdout === "") return [];
-	if (!stdout.endsWith("\n") || result.killed === "timeout") {
-		throw new BackendError("timeout", `Obsidian did not finish answering "${command}" in time. Try again.`);
-	}
-	return stdout.split("\n").filter((line) => line !== "");
-}
-
-/**
- * `files folder=…`: every file below the folder. A missing folder prints nothing, the
- * same as an empty one, so this cannot tell them apart. `folders` can.
- */
-export function parseFiles(stdout: string, result: Pick<CliResult, "killed">): string[] {
-	return parseLines(stdout, result, "files");
-}
-
-/**
- * `folders folder=…`: the folder itself and every folder below it, or null when the
- * folder does not exist. The vault root is listed as `/`. Both are left out of the
- * result.
- */
-export function parseFolders(stdout: string, result: Pick<CliResult, "killed">, folder: string): string[] | null {
-	let lines: string[];
-	try {
-		lines = parseLines(stdout, result, "folders");
-	} catch (e) {
-		if (e instanceof BackendError && e.kind === "not-found") return null;
-		throw e;
-	}
-	return lines.filter((line) => line !== "/" && line !== folder);
-}
-
-/**
  * `search:context query=… format=json`: `[{file, matches: [{line, text}]}]`, or the
  * sentence `No matches found.` (also for a folder that does not exist).
  */

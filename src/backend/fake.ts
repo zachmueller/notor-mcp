@@ -4,7 +4,7 @@
 // - the index is exact-case, and lookups through `stat` ignore case
 // - `readNote`, `properties`, `backlinks` and `outlinks` need the exact indexed path
 // - `search` returns one entry per match, with the whole line
-// - `list` is recursive
+// - `list` is recursive and gives each file's modified time and size
 // - `realpath` follows the symlinks it was told about
 //
 // It is not a model of Obsidian. Link resolution in particular is the simple case
@@ -28,7 +28,15 @@ export interface FakeVaultOptions {
 	symlinks?: Record<string, string>;
 	/** Vault paths of notes whose bytes are not valid UTF-8. */
 	invalidUtf8?: string[];
+	/**
+	 * Vault path → last modified, in milliseconds. A file that is not listed gets a time
+	 * one minute after the file before it, starting at `FAKE_EPOCH`.
+	 */
+	mtimes?: Record<string, number>;
 }
+
+/** The modified time of the first file in a fake vault. */
+export const FAKE_EPOCH = Date.UTC(2026, 0, 1);
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 const WIKILINK = /!?\[\[([^\]|#^]+)(?:[#^][^\]|]*)?(?:\|[^\]]*)?\]\]/g;
@@ -36,6 +44,7 @@ const WIKILINK = /!?\[\[([^\]|#^]+)(?:[#^][^\]|]*)?(?:\|[^\]]*)?\]\]/g;
 export class FakeVaultBackend implements VaultBackend {
 	readonly root: string;
 	private readonly files = new Map<string, string>();
+	private readonly mtimes = new Map<string, number>();
 	private readonly folders = new Set<string>();
 	private readonly symlinks: Array<{ segments: string[]; target: string }>;
 	private readonly invalidUtf8: Set<string>;
@@ -46,7 +55,9 @@ export class FakeVaultBackend implements VaultBackend {
 
 	constructor(options: FakeVaultOptions = {}) {
 		this.root = options.root ?? "/vault";
-		for (const [path, content] of Object.entries(options.files ?? {})) this.write(path, content);
+		for (const [path, content] of Object.entries(options.files ?? {})) {
+			this.write(path, content, options.mtimes?.[path]);
+		}
 		for (const folder of options.folders ?? []) this.addFolder(folder);
 		this.symlinks = Object.entries(options.symlinks ?? {}).map(([link, target]) => ({
 			segments: fold(link).split("/"),
@@ -56,7 +67,8 @@ export class FakeVaultBackend implements VaultBackend {
 	}
 
 	/** Create or replace a file. */
-	write(path: string, content: string): void {
+	write(path: string, content: string, mtime?: number): void {
+		this.mtimes.set(path, mtime ?? this.mtimes.get(path) ?? FAKE_EPOCH + this.files.size * 60_000);
 		this.files.set(path, content);
 		this.addFolder(parentOf(path));
 	}
@@ -143,7 +155,11 @@ export class FakeVaultBackend implements VaultBackend {
 		const below = (p: string) => folder === "" || p.startsWith(`${folder}/`);
 		return {
 			folders: [...this.folders].filter(below).sort(),
-			files: [...this.files.keys()].filter(below).sort(),
+			files: [...this.files.keys()].filter(below).sort().map((file) => ({
+				path: file,
+				mtime: this.mtimes.get(file) ?? FAKE_EPOCH,
+				size: Buffer.byteLength(this.files.get(file) ?? "", "utf8"),
+			})),
 		};
 	}
 

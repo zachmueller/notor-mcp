@@ -59,8 +59,14 @@ describe("the MCP server", () => {
 		);
 		expect(params).toEqual({
 			read_note: { all: ["include_frontmatter", "limit", "offset", "path"], required: ["path"] },
-			search_vault: { all: ["limit", "offset", "path", "query"], required: ["query"] },
-			list_vault: { all: ["limit", "offset", "path", "recursive"], required: [] },
+			search_vault: {
+				all: ["limit", "modified_after", "modified_before", "offset", "path", "query", "sort_by"],
+				required: ["query"],
+			},
+			list_vault: {
+				all: ["limit", "modified_after", "modified_before", "offset", "path", "recursive", "sort_by"],
+				required: [],
+			},
 			read_frontmatter: { all: ["path"], required: ["path"] },
 			get_backlinks: { all: ["limit", "path"], required: ["path"] },
 			get_outlinks: { all: ["path"], required: ["path"] },
@@ -72,6 +78,10 @@ describe("the MCP server", () => {
 		expect(await call("read_note", { path: "ai/Alpha" })).toEqual({ blocks: ["# Alpha\n\nSee [[Beta]].\n"], isError: false });
 		expect((await call("search_vault", { query: "needle" })).blocks[0]).toBe("1 match in 1 file.\n\nai/Beta.md (1 match)\n  1: Back to [[Alpha]]. needle");
 		expect(await call("list_vault", {})).toEqual({ blocks: ["ai/"], isError: false });
+		expect(await call("list_vault", { path: "ai" })).toEqual({
+			blocks: ["ai/Beta.md  (2026-01-01T00:01:00Z, 26 bytes)\nai/Alpha.md  (2026-01-01T00:00:00Z, 44 bytes)"],
+			isError: false,
+		});
 		expect(JSON.parse((await call("read_frontmatter", { path: "ai/Alpha.md" })).blocks[0] ?? "")).toEqual({ title: "Alpha" });
 		expect(await call("get_backlinks", { path: "ai/Alpha.md" })).toEqual({ blocks: ["ai/Beta.md"], isError: false });
 		expect(await call("get_outlinks", { path: "ai/Alpha.md" })).toEqual({

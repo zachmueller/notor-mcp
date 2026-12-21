@@ -10,14 +10,15 @@
 //   has been through the gate's checks. Note content never appears in the code.
 // - The answer comes back as a JSON envelope `{ok, …}` in the result file `A.out`,
 //   written as `.part` and renamed. stdout is not used: `eval` prints captured console
-//   output there, including other sessions' CLI arguments.
+//   output there, including other sessions' CLI arguments. A snippet returns the word
+//   `done`, so the client prints one short line however large the envelope is.
 // - A snippet never signals failure by throwing. Everything is caught and reported in
 //   the envelope.
 // - Temp files are in `os.tmpdir()`, never inside the vault, and are created with
 //   mode 0600. The caller removes them in a `finally`.
 
 /** Writes the envelope to the result file. Shared by every snippet. */
-const DONE = `const done = (r) => { const s = JSON.stringify(r); fs.writeFileSync(A.out + '.part', s, { encoding: 'utf8', mode: 0o600 }); fs.renameSync(A.out + '.part', A.out); return s; };`;
+const DONE = `const done = (r) => { fs.writeFileSync(A.out + '.part', JSON.stringify(r), { encoding: 'utf8', mode: 0o600 }); fs.renameSync(A.out + '.part', A.out); return 'done'; };`;
 
 const wrap = (body: string) => `(async () => {
 	const A = __ARGS__;
@@ -82,6 +83,28 @@ export const STAT = wrap(`
 export const RESOLVE_LINKPATH = wrap(`
 		const file = app.metadataCache.getFirstLinkpathDest(A.name, '');
 		return done({ ok: true, value: file && !file.children ? file.path : null });`);
+
+/**
+ * Everything below a folder, with each file's modified time and size.
+ * Args: `{out, path}`, where `''` is the vault root.
+ *
+ * The CLI's `files` and `folders` return paths only, so they cannot serve a listing
+ * that is sorted or filtered by date. A file is `[path, mtime, size]`, which keeps the
+ * result small for a whole vault.
+ */
+export const LIST = wrap(`
+		const start = A.path === '' ? app.vault.getRoot() : app.vault.getAbstractFileByPath(A.path);
+		if (!start || !start.children) return done({ ok: false, error: 'not-found' });
+		const folders = [];
+		const files = [];
+		const walk = (folder) => {
+			for (const child of folder.children) {
+				if (child.children) { folders.push(child.path); walk(child); }
+				else files.push([child.path, child.stat.mtime, child.stat.size]);
+			}
+		};
+		walk(start);
+		return done({ ok: true, value: { folders, files } });`);
 
 /**
  * What a note links to. Args: `{out, path}`.

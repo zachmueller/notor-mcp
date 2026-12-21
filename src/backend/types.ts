@@ -25,11 +25,19 @@ export interface NoteContent {
 	validUtf8: boolean;
 }
 
+export interface FileEntry {
+	path: string;
+	/** Last modified, in milliseconds since the epoch. */
+	mtime: number;
+	/** Size in bytes. */
+	size: number;
+}
+
 export interface FolderListing {
 	/** Every folder below the listed one, at any depth. The folder itself is left out. */
 	folders: string[];
 	/** Every file below the listed folder, at any depth, of any type. */
-	files: string[];
+	files: FileEntry[];
 }
 
 export interface SearchMatch {

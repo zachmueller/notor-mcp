@@ -267,6 +267,35 @@ describe("search_vault", () => {
 		expect((await searchVault.run(ctx, { query: "  " })).isError).toBe(true);
 	});
 
+	it("orders by modified time when asked, and shows each file's time", async () => {
+		const { ctx, backend } = setup();
+		// ai/Alpha 00:00, ai/Beta 00:01, notes/Long 00:05.
+		const out = text(await searchVault.run(ctx, { query: "needle", sort_by: "modified" }));
+		const order = ["notes/Long.md", "ai/Beta.md", "ai/Alpha.md"].map((file) => out.indexOf(`${file} (`));
+		expect(order.every((at) => at >= 0)).toBe(true);
+		expect([...order].sort((a, b) => a - b)).toEqual(order);
+		expect(out).toContain("ai/Beta.md (2 matches, modified 2026-01-01T00:01:00Z)");
+		expect(backend.calls.filter((c) => c.startsWith("list"))).toHaveLength(1);
+	});
+
+	it("filters by modified time, and counts only what is left", async () => {
+		const { ctx } = setup();
+		const out = text(await searchVault.run(ctx, { query: "needle", modified_after: "2026-01-01T00:01:00Z" }));
+		expect(out.split("\n")[0]).toBe("3 matches in 2 files.");
+		expect(out).not.toContain("ai/Alpha.md");
+		const none = await searchVault.run(ctx, { query: "needle", modified_before: "2025-01-01" });
+		expect(none.blocks).toEqual(["No matches found."]);
+		const bad = await searchVault.run(ctx, { query: "needle", modified_after: "soon" });
+		expect(bad.isError).toBe(true);
+	});
+
+	it("does not list the folder when no date is asked for", async () => {
+		const { ctx, backend } = setup();
+		const out = text(await searchVault.run(ctx, { query: "needle" }));
+		expect(out).not.toContain("modified");
+		expect(backend.calls.some((c) => c.startsWith("list"))).toBe(false);
+	});
+
 	it("keeps the whole result under its size limit and says how to continue", async () => {
 		const files: Record<string, string> = {};
 		for (let i = 0; i < 150; i++) {
@@ -282,35 +311,57 @@ describe("search_vault", () => {
 	});
 });
 
+/** The paths of a listing, without each file's date and size. */
+const paths = (result: ToolResult) => text(result).split("\n").map((line) => line.replace(/ {2}\(.*\)$/, ""));
+
 describe("list_vault", () => {
-	it("lists direct children, folders first, each alphabetical", async () => {
+	it("lists direct children, newest file first and folders last, with each file's date and size", async () => {
 		const { ctx } = setup();
+		// The fake gives each file a time one minute after the one before it.
 		expect((await listVault.run(ctx, { path: "ai" })).blocks).toEqual([
-			"ai/empty/\nai/sub/\nai/Alpha.md\nai/Beta.md\nai/Self.md",
+			[
+				`ai/Self.md  (2026-01-01T00:03:00Z, ${Buffer.byteLength(FILES["ai/Self.md"] ?? "")} bytes)`,
+				`ai/Beta.md  (2026-01-01T00:01:00Z, ${Buffer.byteLength(FILES["ai/Beta.md"] ?? "")} bytes)`,
+				`ai/Alpha.md  (2026-01-01T00:00:00Z, ${Buffer.byteLength(FILES["ai/Alpha.md"] ?? "")} bytes)`,
+				"ai/empty/",
+				"ai/sub/",
+			].join("\n"),
+		]);
+	});
+
+	it("lists alphabetically, folders first, when asked", async () => {
+		const { ctx } = setup();
+		expect(paths(await listVault.run(ctx, { path: "ai", sort_by: "alphabetical" }))).toEqual([
+			"ai/empty/", "ai/sub/", "ai/Alpha.md", "ai/Beta.md", "ai/Self.md",
 		]);
 	});
 
 	it("lists the vault root without the excluded folder", async () => {
 		const { ctx } = setup();
-		expect((await listVault.run(ctx, {})).blocks).toEqual(["ai/\nnotes/\nRoot.md"]);
+		expect(paths(await listVault.run(ctx, { sort_by: "alphabetical" }))).toEqual(["ai/", "notes/", "Root.md"]);
 		expect(text(await listVault.run(setup(FILES, []).ctx, {}))).toContain("shared/");
 	});
 
 	it("lists everything below a folder when recursive, still without excluded paths", async () => {
 		const { ctx } = setup();
-		const out = text(await listVault.run(ctx, { recursive: true, limit: 500 }));
-		expect(out.split("\n")).toEqual([
+		expect(paths(await listVault.run(ctx, { recursive: true, limit: 500, sort_by: "alphabetical" }))).toEqual([
 			"ai/", "ai/empty/", "ai/sub/", "notes/", "notes/img/",
 			"ai/Alpha.md", "ai/Beta.md", "ai/Self.md", "ai/sub/Gamma.md", "notes/img/pic.png", "notes/Journal.md",
 			"notes/Long.md", "Root.md",
+		]);
+		// Newest first across the whole tree: the order the files were made in, reversed.
+		expect(paths(await listVault.run(ctx, { recursive: true, limit: 4 }))).toEqual([
+			"Root.md", "notes/img/pic.png", "notes/Long.md", "notes/Journal.md",
+			"(9 more not shown. Continue with offset=4.)",
 		]);
 	});
 
 	it("hides only the excluded part of a folder that is partly excluded", async () => {
 		const { ctx } = setup(FILES, ["shared/notor/"]);
-		expect((await listVault.run(ctx, { path: "shared" })).blocks).toEqual(["shared/carp/"]);
-		const all = text(await listVault.run(ctx, { path: "shared", recursive: true }));
-		expect(all).toBe("shared/carp/\nshared/carp/Readme.md");
+		expect(paths(await listVault.run(ctx, { path: "shared" }))).toEqual(["shared/carp/"]);
+		expect(paths(await listVault.run(ctx, { path: "shared", recursive: true }))).toEqual([
+			"shared/carp/Readme.md", "shared/carp/",
+		]);
 	});
 
 	it("refuses an excluded folder with its real location, and a folder outside the vault", async () => {
@@ -323,11 +374,40 @@ describe("list_vault", () => {
 
 	it("pages with limit and offset and says how many are left", async () => {
 		const { ctx } = setup();
-		expect((await listVault.run(ctx, { path: "ai", limit: 2 })).blocks).toEqual([
-			"ai/empty/\nai/sub/\n(3 more not shown. Continue with offset=2.)",
+		const alphabetical = { path: "ai", sort_by: "alphabetical" as const };
+		expect(paths(await listVault.run(ctx, { ...alphabetical, limit: 2 }))).toEqual([
+			"ai/empty/", "ai/sub/", "(3 more not shown. Continue with offset=2.)",
 		]);
-		expect((await listVault.run(ctx, { path: "ai", limit: 2, offset: 4 })).blocks).toEqual(["ai/Self.md"]);
+		expect(paths(await listVault.run(ctx, { ...alphabetical, limit: 2, offset: 4 }))).toEqual(["ai/Self.md"]);
 		expect(text(await listVault.run(ctx, { path: "ai", offset: 9 }))).toContain("past the last one");
+	});
+
+	it("filters files by modified time, with an ISO time or a duration counted back from now", async () => {
+		const { ctx } = setup();
+		// ai/Alpha 00:00, ai/Beta 00:01, ai/sub/Gamma 00:02, ai/Self 00:03.
+		const after = await listVault.run(ctx, { path: "ai", recursive: true, modified_after: "2026-01-01T00:02:00Z" });
+		expect(paths(after)).toEqual(["ai/Self.md", "ai/sub/Gamma.md", "ai/empty/", "ai/sub/"]);
+		const before = await listVault.run(ctx, { path: "ai", recursive: true, modified_before: "2026-01-01T00:01:00Z" });
+		expect(paths(before)).toEqual(["ai/Beta.md", "ai/Alpha.md", "ai/empty/", "ai/sub/"]);
+		const both = await listVault.run(ctx, {
+			path: "ai", recursive: true, modified_after: "2026-01-01T00:01:00Z", modified_before: "2026-01-01T00:02:00Z",
+		});
+		expect(paths(both)).toEqual(["ai/sub/Gamma.md", "ai/Beta.md", "ai/empty/", "ai/sub/"]);
+
+		// "90s ago" as a duration: two minutes back from 00:03:30 is 00:01:30.
+		const now = Date.UTC(2026, 0, 1, 0, 3, 30);
+		const recent = await listVault.run(ctx, { path: "ai", recursive: true, modified_after: "2m" }, now);
+		expect(paths(recent)).toEqual(["ai/Self.md", "ai/sub/Gamma.md", "ai/empty/", "ai/sub/"]);
+	});
+
+	it("says so when nothing was modified in that time, and rejects a bad time", async () => {
+		const { ctx } = setup();
+		expect((await listVault.run(ctx, { path: "notes/img", modified_after: "2030-01-01" })).blocks).toEqual([
+			"notes/img/ has nothing modified in that time.",
+		]);
+		const bad = await listVault.run(ctx, { path: "ai", modified_after: "last week" });
+		expect(bad.isError).toBe(true);
+		expect(text(bad)).toContain('Invalid time filter value: "last week"');
 	});
 
 	it("tells an empty folder from a missing one", async () => {

@@ -129,35 +129,6 @@ describe("ObsidianCliBackend: commands", () => {
 		await expect(backend.vaultRoot()).rejects.toMatchObject({ kind: "unexpected-output" });
 	});
 
-	it("list asks for folders first and returns null for a missing folder without asking for files", async () => {
-		const { backend, calls } = backendWith(sequence(answer('Error: Folder "ai/nope" not found.\n')));
-		expect(await backend.list("ai/nope")).toBeNull();
-		expect(calls).toEqual([["vault=my-vault", "folders", "folder=ai/nope"]]);
-	});
-
-	it("list combines both listings and accepts no files at all", async () => {
-		const full = backendWith(sequence(answer("ai\nai/sub\n"), answer("ai/A.md\nai/sub/B.md\n")));
-		expect(await full.backend.list("ai")).toEqual({ folders: ["ai/sub"], files: ["ai/A.md", "ai/sub/B.md"] });
-		expect(full.calls).toEqual([
-			["vault=my-vault", "folders", "folder=ai"],
-			["vault=my-vault", "files", "folder=ai"],
-		]);
-
-		const empty = backendWith(sequence(answer("ai/empty\n"), answer("")));
-		expect(await empty.backend.list("ai/empty")).toEqual({ folders: [], files: [] });
-	});
-
-	it("list sends no folder= for the vault root", async () => {
-		const { backend, calls } = backendWith(sequence(answer("/\nai\n"), answer("Root.md\nai/A.md\n")));
-		expect(await backend.list("")).toEqual({ folders: ["ai"], files: ["Root.md", "ai/A.md"] });
-		expect(calls).toEqual([["vault=my-vault", "folders"], ["vault=my-vault", "files"]]);
-	});
-
-	it("list treats an empty answer to folders as a failure, since folders always prints", async () => {
-		const { backend } = backendWith(sequence(answer("")));
-		await expect(backend.list("ai")).rejects.toMatchObject({ kind: "empty-answer" });
-	});
-
 	it("search sends the pattern as a regular expression, without a limit", async () => {
 		const { backend, calls } = backendWith(sequence(answer("No matches found.\n")));
 		expect(await backend.search("a/b|c", "ai")).toEqual([]);
@@ -170,17 +141,14 @@ describe("ObsidianCliBackend: commands", () => {
 		expect(calls[0]).toEqual(["vault=my-vault", "search:context", "query=/needle/", "format=json"]);
 	});
 
-	it("keeps only what is below the folder by whole segments, however the CLI filters", async () => {
+	it("search keeps only what is below the folder by whole segments, however the CLI filters", async () => {
 		const hits = JSON.stringify([
 			{ file: "ai/A.md", matches: [{ line: 1, text: "needle" }] },
 			{ file: "ai-old/B.md", matches: [{ line: 1, text: "needle" }] },
 			{ file: "notes/ai/C.md", matches: [{ line: 1, text: "needle" }] },
 		]);
-		const searched = backendWith(sequence(answer(hits)));
-		expect((await searched.backend.search("needle", "ai")).map((h) => h.file)).toEqual(["ai/A.md"]);
-
-		const listed = backendWith(sequence(answer("ai\nai/sub\nai-old\n"), answer("ai/A.md\nai-old/B.md\nai/sub/C.md\n")));
-		expect(await listed.backend.list("ai")).toEqual({ folders: ["ai/sub"], files: ["ai/A.md", "ai/sub/C.md"] });
+		const { backend } = backendWith(sequence(answer(hits)));
+		expect((await backend.search("needle", "ai")).map((h) => h.file)).toEqual(["ai/A.md"]);
 	});
 
 	it("properties returns null for a note without frontmatter", async () => {
@@ -289,6 +257,36 @@ describe("ObsidianCliBackend: fixed eval snippets", () => {
 		expect(await found.backend.outlinks("ai/A.md")).toEqual({ resolved: ["ai/B.md"], unresolved: ["Missing"] });
 		const missing = backendWith(evalRunner({ ok: false, error: "not-found" }));
 		await expect(missing.backend.outlinks("ai/Nope.md")).rejects.toMatchObject({ kind: "not-found" });
+	});
+
+	it("list returns folders, and files with their modified time and size", async () => {
+		const value = { folders: ["ai/sub"], files: [["ai/A.md", 1767225600000, 120], ["ai/sub/B.md", 1767225660000, 0]] };
+		const { backend, calls } = backendWith(evalRunner({ ok: true, value }));
+		expect(await backend.list("ai")).toEqual({
+			folders: ["ai/sub"],
+			files: [
+				{ path: "ai/A.md", mtime: 1767225600000, size: 120 },
+				{ path: "ai/sub/B.md", mtime: 1767225660000, size: 0 },
+			],
+		});
+		expect(snippetArgs(calls[0] ?? [])["path"]).toBe("ai");
+		// One call, and it is an eval: the CLI's `files` and `folders` are not used.
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.[1]).toBe("eval");
+	});
+
+	it("list passes the empty path for the vault root, and returns null for a missing folder", async () => {
+		const root = backendWith(evalRunner({ ok: true, value: { folders: [], files: [] } }));
+		expect(await root.backend.list("")).toEqual({ folders: [], files: [] });
+		expect(snippetArgs(root.calls[0] ?? [])["path"]).toBe("");
+		const missing = backendWith(evalRunner({ ok: false, error: "not-found" }));
+		expect(await missing.backend.list("ai/nope")).toBeNull();
+	});
+
+	it("list rejects a result of the wrong shape", async () => {
+		for (const value of [{ folders: [1], files: [] }, { folders: [], files: [["a.md", "now", 1]] }, { folders: [], files: ["a.md"] }, { files: [] }]) {
+			await expect(backendWith(evalRunner({ ok: true, value })).backend.list("ai")).rejects.toMatchObject({ kind: "eval-failed" });
+		}
 	});
 
 	it("rejects a result of the wrong shape", async () => {

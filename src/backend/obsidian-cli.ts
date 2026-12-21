@@ -5,6 +5,7 @@
 // - passes `vault=<name>`: without it the CLI picks whichever vault is focused
 // - is bounded and killed with SIGKILL, never waited on (see `cli-runner.ts`)
 // - is judged by its output, never by its exit code (see `cli-parse.ts`)
+// - gets its `eval` answer from a result file, never from stdout
 // - is retried for a few seconds while the vault answers `Command "…" not found`,
 //   which is what a vault that is still loading says. Nothing in this file writes,
 //   so a retry is always safe.
@@ -14,14 +15,13 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-	classifyEvalWithoutResult, classifyResult, parseBacklinks, parseFiles, parseFolders, parseProperties,
-	parseSearch, parseVaultInfo,
+	classifyEvalWithoutResult, classifyResult, parseBacklinks, parseProperties, parseSearch, parseVaultInfo,
 } from "./cli-parse.js";
 import { runCli, type CliResult, type CliRunner } from "./cli-runner.js";
-import { fillSnippet, OUTLINKS, READ_NOTE, RESOLVE_LINKPATH, STAT } from "./snippets.js";
+import { fillSnippet, LIST, OUTLINKS, READ_NOTE, RESOLVE_LINKPATH, STAT } from "./snippets.js";
 import {
-	BackendError, type FolderListing, type NoteContent, type Outlinks, type PathStat, type SearchHit,
-	type VaultBackend,
+	BackendError, type FileEntry, type FolderListing, type NoteContent, type Outlinks, type PathStat,
+	type SearchHit, type VaultBackend,
 } from "./types.js";
 import { silentLog, type Logger } from "../log.js";
 
@@ -54,9 +54,9 @@ interface Envelope {
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
- * Is a path below a folder, by whole segments? The CLI's `folder=` and `path=` filters
- * are applied again here, so that a folder never brings in a sibling whose name only
- * starts the same way (`ai` and `ai-old`), however the CLI matches them.
+ * Is a path below a folder, by whole segments? The CLI's `path=` filter is applied
+ * again here, so that a folder never brings in a sibling whose name only starts the
+ * same way (`ai` and `ai-old`), however the CLI matches it.
  */
 const below = (folder: string) => (p: string) => folder === "" || p.startsWith(`${folder}/`);
 
@@ -264,13 +264,25 @@ export class ObsidianCliBackend implements VaultBackend {
 	}
 
 	async list(folder: string): Promise<FolderListing | null> {
-		const scope = folder === "" ? [] : [`folder=${folder}`];
-		// `folders` goes first. It always prints something and says when the folder is
-		// missing, which `files` does not: there, nothing at all is a valid answer.
-		const folders = await this.command(["folders", ...scope], true, (out, r) => parseFolders(out, r, folder));
-		if (folders === null) return null;
-		const files = await this.command(["files", ...scope], false, parseFiles);
-		return { folders: folders.filter(below(folder)), files: files.filter(below(folder)) };
+		const { envelope } = await this.evalSnippet(LIST, { path: folder });
+		const unexpected = () => new BackendError("eval-failed", "Obsidian returned an unexpected result for a listing.");
+		if (!envelope.ok) {
+			if (envelope.error === "not-found") return null;
+			throw unexpected();
+		}
+		const value = envelope.value as { folders?: unknown; files?: unknown } | undefined;
+		if (!value || !Array.isArray(value.folders) || !Array.isArray(value.files)) throw unexpected();
+		const folders = value.folders.map((f: unknown) => {
+			if (typeof f !== "string") throw unexpected();
+			return f;
+		});
+		const files = value.files.map((f: unknown): FileEntry => {
+			if (!Array.isArray(f)) throw unexpected();
+			const [path_, mtime, size] = f as unknown[];
+			if (typeof path_ !== "string" || typeof mtime !== "number" || typeof size !== "number") throw unexpected();
+			return { path: path_, mtime, size };
+		});
+		return { folders, files };
 	}
 
 	async search(pattern: string, folder: string): Promise<SearchHit[]> {
