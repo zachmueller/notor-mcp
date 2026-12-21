@@ -1,9 +1,48 @@
 #!/usr/bin/env node
 // notor-mcp entry point.
-//   notor-mcp              -> stdio MCP server (what Claude Code launches)
-//   notor-mcp review [id]  -> serve a pending review in the browser, or list pending reviews
+//   notor-mcp [--config <path>]   -> stdio MCP server (what Claude Code launches)
+//   notor-mcp review [id]         -> serve a pending review in the browser (not built yet)
 //
-// Not implemented yet. See the design note (path in CLAUDE.local.md) for the plan.
+// stdout belongs to the MCP protocol. Everything else goes to stderr.
 
-process.stderr.write("notor-mcp: not implemented yet\n");
-process.exit(1);
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { ObsidianCliBackend } from "./backend/obsidian-cli.js";
+import { ConfigError, loadConfig, resolveConfigPath } from "./config.js";
+import { PathGate } from "./gate.js";
+import { stderrLog as log } from "./log.js";
+import { createServer } from "./server.js";
+import { checkStartup } from "./startup.js";
+
+async function main(): Promise<void> {
+	const argv = process.argv.slice(2);
+	if (argv[0] === "review") {
+		log("the review command is not implemented yet");
+		process.exitCode = 1;
+		return;
+	}
+
+	const configPath = resolveConfigPath(argv, process.env);
+	const config = await loadConfig(configPath);
+
+	const backend = new ObsidianCliBackend({ bin: config.obsidianBin, vault: config.vault, log });
+	const gate = new PathGate(config, backend);
+	const server = createServer({ backend, gate, log });
+
+	// Connect first: the handshake must not wait for Obsidian. The check only reports.
+	// Each tool call finds out for itself whether Obsidian can be reached.
+	await server.connect(new StdioServerTransport());
+	log(`serving vault "${config.vault}" (config: ${configPath})`);
+
+	const startup = await checkStartup({ bin: config.obsidianBin, vault: config.vault });
+	log(
+		startup.verdict === "ready"
+			? "startup check: ready"
+			: `startup check: ${startup.verdict}. ${startup.message} Tools will report this until it is fixed.`,
+	);
+}
+
+main().catch((e: unknown) => {
+	if (e instanceof ConfigError) log(`config error: ${e.message}`);
+	else log(`fatal: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+	process.exit(1);
+});
