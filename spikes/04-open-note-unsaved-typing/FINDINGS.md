@@ -24,7 +24,9 @@ Typing is simulated two ways, with the same outcome:
 
 Background facts measured first:
 
-- The editor autosaves about **2 seconds** after the last change.
+- The editor autosaves about **2 seconds** after the first unsaved change, and again
+  every 2 seconds while typing continues (measured in spike 09; this line used to say
+  "after the last change").
 - While the editor is dirty, `adapter.read`, `vault.read` and `vault.cachedRead` all
   return the **file on disk**, without the unsaved typing.
 
@@ -81,6 +83,10 @@ The editor and the file agreed after the autosave in every scenario.
    The second is recommended. The dirty flag clears about 2 seconds after the last
    keystroke, so a short retry succeeds unless the user is typing continuously, and
    then refusing is the right answer.
+
+   *Tested later in [spike 09](../09-overwrite-guard/FINDINGS.md):* the guard works, but
+   the retry does not succeed. When the flag clears, the typing has just been saved and
+   the base is stale.
 
 5. **Reading view is not a special case (I).** The hidden editor buffer is stale while
    the note is in reading view, but it is reloaded on the switch back and does not

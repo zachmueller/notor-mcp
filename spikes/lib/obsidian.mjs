@@ -39,10 +39,14 @@ export function scratchVault() {
  * after the first output, or after `timeoutMs` with no output at all, the process is
  * SIGKILLed and whatever was printed is returned with `killed: true`. Callers decide
  * whether that output is complete (an envelope or JSON either parses or it doesn't).
+ *
+ * `vault: null` sends no `vault=` argument, for commands that are not about one vault
+ * (`vaults`). `env` replaces the child's environment (spike 10 points `HOME` elsewhere).
  */
-export function cliRaw(vault, args, { bin = OBSIDIAN_BIN, timeoutMs = 30_000, settleMs = 1_000 } = {}) {
+export function cliRaw(vault, args, { bin = OBSIDIAN_BIN, timeoutMs = 30_000, settleMs = 1_000, env } = {}) {
 	return new Promise((resolve, reject) => {
-		const child = spawn(bin, [`vault=${vault}`, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+		const argv = vault == null ? args : [`vault=${vault}`, ...args];
+		const child = spawn(bin, argv, { stdio: ["ignore", "pipe", "pipe"], ...(env ? { env } : {}) });
 		const out = [];
 		const err = [];
 		let killed = false;

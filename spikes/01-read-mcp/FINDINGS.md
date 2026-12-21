@@ -4,9 +4,9 @@
 be registered at user scope in Claude Code?
 
 **Answer.** The server works. It was driven over stdio by the MCP SDK client with a
-bare `PATH`, 12 of 12 checks passing. It has **not** been registered at user scope yet
-(see the end). The CLI turned out to have one serious reliability problem that the
-backend must be built around.
+bare `PATH`, 12 of 12 checks passing, and it is registered at user scope, where Claude
+Code starts it and connects (see the end). The CLI turned out to have one serious
+reliability problem that the backend must be built around.
 
 - `server.mjs`: `read_note`, `search_vault`, `list_vault`, `get_backlinks`. No gate, no
   excludes, no overlay.
@@ -93,21 +93,32 @@ The very first `vault=<scratch> vault` call of the session answered
 `Error: Command "vault" not found. Did you mean: daily?`. Three retries and every later
 call worked. The startup check should retry once before reporting a problem.
 
-## Not done: user-scope registration
+*Explained in [spike 10](../10-startup-detection/FINDINGS.md):* a vault that is still
+loading answers this way, for about a second after Obsidian starts or after a call has
+opened a closed vault.
 
-The spike step asks for the server to be registered at user scope. That changes
-`~/.claude.json` for every future session, and the attempt was blocked pending the
-user's approval. The command is:
+## User-scope registration
+
+Registered with:
 
 ```sh
 claude mcp add --scope user notor-mcp-spike \
   -e NOTOR_MCP_VAULT=<vault> \
+  -e OBSIDIAN_BIN=/Applications/Obsidian.app/Contents/MacOS/obsidian-cli \
   -- "$(command -v node)" /path/to/notor-mcp/spikes/01-read-mcp/server.mjs
 ```
 
-What that would still add over the smoke test: proof that the server starts under the
-environment Claude Code really gives it. The smoke test already starts it with
-`PATH=/nonexistent`, so no dependence on `PATH` is expected.
+`claude mcp get notor-mcp-spike` then reports `Status: ✔ Connected`, so the server
+starts under the environment Claude Code gives it and completes the MCP handshake.
+
+- The `claude` binary may not be on `PATH` when Claude Code runs as an editor
+  extension. It is inside the extension's folder.
+- Registered servers load when a session starts, so the tools appear in new sessions
+  only. Calling them from inside a real session was done later, in
+  [spike 07](../07-registered-server/FINDINGS.md).
+- The tools are named `mcp__notor-mcp-spike__…`. An allow rule written for the real
+  server's name does not cover them, so they prompt for permission.
+- Remove it once the real server exists: `claude mcp remove notor-mcp-spike -s user`.
 
 ## Not covered
 
