@@ -103,6 +103,9 @@ const APPLY = `(async () => {
  * Both ranges are measured against the file as it is on disk: the edit's range from
  * `base` to `next`, the user's range from the file to the editor's buffer. The check
  * runs inside the `vault.process` callback, where `cur === base` is already known.
+ *
+ * If `view.dirty` is missing, the buffer comparison alone decides whether a view has
+ * unsaved typing, and the result carries `dirtyFlag: 'missing'`.
  */
 const APPLY_GUARDED = `(async () => {
 	const A = __ARGS__;
@@ -127,16 +130,24 @@ const APPLY_GUARDED = `(async () => {
 			return [p, a.length - s];
 		};
 		const B = lines(base);
+		let flagMissing = false;
 		const crlf = base.includes('\\r\\n');
 		const edit = changed(B, lines(next));
 		const guard = () => {
 			for (const v of views) {
-				if (typeof v.dirty !== 'boolean') return { error: 'dirty-flag-missing' };
-				if (!v.dirty) continue;
+				const buffer = lines(v.getViewData());
+				// view.dirty is not part of Obsidian's API. If it is gone, fall back to
+				// the documented signal: the view's buffer differs from the file.
+				let unsaved = v.dirty;
+				if (typeof unsaved !== 'boolean') {
+					flagMissing = true;
+					unsaved = buffer.join('\\n') !== B.join('\\n');
+				}
+				if (!unsaved) continue;
 				// Obsidian does not merge an outside change into a dirty editor when the
 				// file has CRLF line endings: its next autosave writes the edit away.
 				if (crlf) return { error: 'open-and-dirty', reason: 'crlf' };
-				const user = changed(B, lines(v.getViewData()));
+				const user = changed(B, buffer);
 				// Touching counts: a neighbouring line is close enough to misplace text.
 				if (user[0] <= edit[1] && user[1] >= edit[0]) return { error: 'open-and-dirty', editLines: edit, unsavedLines: user };
 			}
@@ -149,9 +160,11 @@ const APPLY_GUARDED = `(async () => {
 			refused = guard();
 			return refused ? cur : next;
 		});
-		if (stale) return done({ ok: false, error: 'stale' });
-		if (refused) return done({ ok: false, ...refused });
-		return done({ ok: true, editLines: edit });
+		// Reported on every outcome, so the server can say once that the flag is gone.
+		const note = flagMissing ? { dirtyFlag: 'missing' } : {};
+		if (stale) return done({ ok: false, error: 'stale', ...note });
+		if (refused) return done({ ok: false, ...refused, ...note });
+		return done({ ok: true, editLines: edit, ...note });
 	} catch (e) {
 		return done({ ok: false, error: 'exception', message: String(e && e.message || e) });
 	} finally {
@@ -188,7 +201,7 @@ const check = (name, pass, detail) => {
 };
 const obs = (name, detail) => console.log(`OBS   ${name}${detail ? `\n      ${detail}` : ""}`);
 const section = (s) => console.log(`\n── ${s}`);
-const show = (r) => j(r && { ok: r.ok, error: r.error, reason: r.reason, openViews: r.openViews, editLines: r.editLines, unsavedLines: r.unsavedLines });
+const show = (r) => j(r && { ok: r.ok, error: r.error, reason: r.reason, dirtyFlag: r.dirtyFlag, openViews: r.openViews, editLines: r.editLines, unsavedLines: r.unsavedLines });
 
 const ev = async (body, params) => {
 	const { envelope, raw } = await evalEnvelope(vault, body, params);
@@ -340,9 +353,11 @@ try {
 			{ path: rel },
 		);
 		const gaps = t.continuous.saves.slice(1).map((s, i) => s - t.continuous.saves[i]);
+		// Usually 2.0 s. Sometimes about 1.5 s: the save timer does not restart on a
+		// keystroke, so one that Obsidian started shortly before still counts.
 		check(
-			"one keystroke: the note is saved and the flag clears 2 s later",
-			t.once.saves.length === 1 && t.once.firstClear > 1800 && t.once.firstClear < 2600,
+			"one keystroke: the note is saved and the flag clears within 2 s",
+			t.once.saves.length === 1 && t.once.firstClear > 1000 && t.once.firstClear < 2600,
 			`saved at ${t.once.saves[0]} ms, flag clear at ${t.once.firstClear} ms`,
 		);
 		check(
@@ -714,6 +729,55 @@ try {
 		rel = await open("c-crlf-clean", "c1\r\nc2\r\nc3\r\nc4\r\n");
 		r = await applyGuarded(rel, "c1\r\nc2\r\nc3\r\nc4\r\n", "c1\r\nc2\r\nc3\r\nc4 MCP\r\n");
 		check("a CRLF note open and clean: applied, line endings kept", r.ok === true && (await disk(rel)) === "c1\r\nc2\r\nc3\r\nc4 MCP\r\n", `${show(r)} ${j(await disk(rel))}`);
+		await closeAll();
+	}
+	{
+		// `view.dirty` missing: the buffer comparison takes over. The field is deleted
+		// from the view for the test, as in A7. That also changes how Obsidian itself
+		// treats the view, so only the snippet's decision is checked here, not what
+		// Obsidian does with an edit that is let through next to unsaved typing.
+		const dropFlag = (rel) => ev(VIEWS + "delete views[0].dirty; return typeof views[0].dirty;", { path: rel });
+		const restoreFlag = (rel, dirty) => ev(VIEWS + "views[0].dirty = P.dirty; if (P.dirty) views[0].requestSave(); return null;", { path: rel, dirty });
+
+		let rel = await open("c-noflag-overlap", SEED);
+		await type(rel, " TYPED", 1, 6);
+		await dropFlag(rel);
+		let r = await applyGuarded(rel, await baseOf(rel), SEED.replace("line 2", "line two"));
+		const diskRight = await disk(rel);
+		await restoreFlag(rel, true);
+		await sleep(AUTOSAVE_WAIT);
+		check(
+			"flag missing, typing on the edited line: refused through the buffer comparison, and the result says the flag is missing",
+			r.error === "open-and-dirty" && r.dirtyFlag === "missing" && diskRight === SEED && (await disk(rel)).includes("line 2 TYPED"),
+			`${show(r)} ${j(await disk(rel))}`,
+		);
+
+		rel = await open("c-noflag-overwrite", SEED);
+		await type(rel, " TYPED", 1, 6);
+		await dropFlag(rel);
+		r = await applyGuarded(rel, await baseOf(rel), NEW);
+		await restoreFlag(rel, true);
+		await sleep(AUTOSAVE_WAIT);
+		check("flag missing, whole-note overwrite with unsaved typing: refused", r.error === "open-and-dirty" && r.dirtyFlag === "missing" && (await disk(rel)).includes("TYPED"), show(r));
+
+		rel = await open("c-noflag-apart", SEED);
+		await type(rel, " TYPED", 1, 6);
+		await dropFlag(rel);
+		const st = (await state(rel))[0];
+		const decision = await ev(
+			VIEWS + "const lines = s => s.replace(/\\r\\n/g, '\\n').split('\\n'); const B = lines(await app.vault.adapter.read(P.path)); return lines(views[0].getViewData()).join('\\n') !== B.join('\\n');",
+			{ path: rel },
+		);
+		await restoreFlag(rel, true);
+		await sleep(AUTOSAVE_WAIT);
+		check("flag missing, typing present: the buffer comparison sees the unsaved typing", decision === true && st.bufferDiffers === true, `bufferDiffers=${decision}`);
+
+		rel = await open("c-noflag-clean", SEED);
+		await dropFlag(rel);
+		r = await applyGuarded(rel, SEED, NEW);
+		await restoreFlag(rel, false);
+		check("flag missing, nothing unsaved: applied, with the marker", r.ok === true && r.dirtyFlag === "missing" && (await disk(rel)) === NEW, show(r));
+
 		await closeAll();
 	}
 } finally {

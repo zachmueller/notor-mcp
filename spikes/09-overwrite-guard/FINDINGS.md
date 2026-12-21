@@ -7,7 +7,7 @@ field instead of treating the note as clean. Does that guard work, also with the
 open in two panes? And what happens to the case spike 04 left open: a `replace_in_note`
 that replaces a large region containing the line being typed on?
 
-**Answer.** The guard works as decided: 28 of 28 checks pass (`run.mjs`). Three results
+**Answer.** The guard works as decided: 32 of 32 checks pass (`run.mjs`). Three results
 go beyond it:
 
 1. **The MCP's retry of a refused overwrite cannot succeed after real typing.** The flag
@@ -55,11 +55,13 @@ What the port has to keep:
 
 Measured along the way:
 
-- **Obsidian saves 2 s after the first unsaved keystroke, and again every 2 s while
+- **Obsidian saves within 2 s of the first unsaved keystroke, and again every 2 s while
   typing continues.** With a key every 0.3 s the saves came at 2.0, 4.1 and 6.2 s. The
   flag is clear from each save until the next keystroke. So unsaved typing is never
   older than about 2 s, and the flag is not set without a break while someone types.
-  (Spike 04 said "2 seconds after the last change". It is the first.)
+  (Spike 04 said "2 seconds after the last change". It is the first.) After a single
+  keystroke the save came at 2.0 s in most runs and at 1.5 s in some: the timer does
+  not restart on a keystroke, so one that was already running still counts.
 - An overwrite repeated for 6 s of continuous typing was never applied: all 20 attempts
   were refused. One that falls into the gap after a save meets a changed file and is
   `stale`.
@@ -85,7 +87,7 @@ with the file (line endings normalised) agreed with the flag in 7 of 9 states:
 The two differences are both harmless: the buffer comparison sees the typing from every
 pane, and it does not fire when the typing has been undone. It could stand in for the
 flag if a future Obsidian drops `dirty`, instead of refusing every overwrite of an open
-note.
+note. Part C does exactly that.
 
 ## The retry never ends in success
 
@@ -145,21 +147,25 @@ paragraph block or a section.
 | LF, typing on line 1, edit on line 4 | Both survive (spike 04). |
 
 The MCP has reported `ok` by then, so this loss is silent too. Any typing in a CRLF note
-converts it to LF on the next save, so such notes do not stay CRLF once edited in
-Obsidian. The real vault used for the earlier spikes has none.
+converts it to LF on the next save, and so does switching the note to reading view, so
+such notes do not stay CRLF once touched in Obsidian. The real vault used for the earlier spikes has none.
 
 ## Part C: one rule for every content write
 
-`APPLY_GUARDED` in `run.mjs` is a candidate, not a decision. It is the plain apply with
-this check inside the `vault.process` callback:
+`APPLY_GUARDED` in `run.mjs` was written as a candidate and has since been chosen (see
+the end of this file). It is the plain apply with this check inside the `vault.process`
+callback:
 
 - Work out the range of lines the edit replaces (common prefix and suffix of `base` and
   `next`).
-- For each open view with `dirty` set, work out the range of lines that differ between
-  the file and the view's buffer.
+- For each open view with unsaved typing, work out the range of lines that differ
+  between the file and the view's buffer.
 - If the two ranges overlap or touch, return `open-and-dirty`.
-- If the file has CRLF line endings and any view is dirty, return `open-and-dirty`.
-- A view without a boolean `dirty` is `dirty-flag-missing`, as in part A.
+- If the file has CRLF line endings and any view has unsaved typing, return
+  `open-and-dirty`.
+- A view has unsaved typing when its `dirty` flag says so. **If the view has no boolean
+  `dirty`, the buffer comparison decides instead** (the buffer differs from the file,
+  line endings normalised), and the result carries `dirtyFlag: "missing"`.
 
 | Test | Result |
 |------|--------|
@@ -172,6 +178,14 @@ this check inside the `vault.process` callback:
 | Whole-note overwrite, unsaved typing | Refused. |
 | CRLF note, unsaved typing anywhere | Refused. |
 | CRLF note, open and clean | Applied, line endings kept. |
+| Flag missing, typing on the edited line | Refused through the buffer comparison; result marked `dirtyFlag: "missing"`. |
+| Flag missing, whole-note overwrite with unsaved typing | Refused, marked. |
+| Flag missing, nothing unsaved | Applied, marked. |
+
+The flag was removed from the view for those three tests, as in part A. That also
+changes how Obsidian itself treats the view, so they check the snippet's decision only.
+What Obsidian does with an edit that is let through next to unsaved typing, in a
+version without the flag, cannot be simulated.
 
 A whole-note overwrite is simply the widest edit, so this rule contains the guard of
 part A. One snippet would serve `write_note`, `replace_in_note` and
@@ -200,6 +214,20 @@ not held back.
 5. **CRLF notes need the guard for any write while dirty.** Rare, and covered by the same
    rule. (Proposed.)
 
+## Decided afterwards
+
+On 2026-12-21, with these results:
+
+- **One guarded apply for every content write:** the line-overlap rule of part C.
+- **No retry of a refused overwrite.** `open-and-dirty` goes back to Claude at once. For
+  `replace_in_note` and `update_frontmatter` the server waits for the autosave and takes
+  the `stale` path.
+- **A missing `view.dirty` falls back to the buffer comparison,** as part C now does,
+  instead of the `dirty-flag-missing` refusal of part A.
+
+`OVERWRITE` (part A) stays in `run.mjs` as the record of the guard as first decided.
+`APPLY_GUARDED` is the one to port.
+
 ## Not covered
 
 - **A human typing.** Typing was simulated with editor transactions, as in spike 04. IME
@@ -221,4 +249,4 @@ NOTOR_SPIKE_VAULT=<scratch> node spikes/09-overwrite-guard/run.mjs
 ```
 
 It opens and closes notes in the scratch vault's window, including one split pane, and
-takes about four minutes because every scenario waits for an autosave.
+takes about five minutes because every scenario waits for an autosave.

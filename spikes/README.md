@@ -95,7 +95,7 @@ node spikes/05-frontmatter-formatting/run.mjs
 node spikes/06-codemirror-merge/build.mjs && node spikes/06-codemirror-merge/run.mjs   # needs Chrome, not Obsidian
 node spikes/07-registered-server/run.mjs <folder> <note> <query>   # starts headless Claude Code sessions, about $1
 node spikes/08-move-link-rewriting/run.mjs          # switches the link-update setting and restores it; opens dialogs briefly
-node spikes/09-overwrite-guard/run.mjs              # opens and closes notes; about four minutes
+node spikes/09-overwrite-guard/run.mjs              # opens and closes notes; about five minutes
 node spikes/10-startup-detection/run.mjs simulate   # needs no Obsidian: fake sockets under a temp HOME
 node spikes/10-startup-detection/run.mjs probe      # the startup check, once, in the current state
 node spikes/10-startup-detection/run.mjs watch      # records while a person quits or reconfigures Obsidian
