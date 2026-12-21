@@ -3,14 +3,22 @@
 // Claude Code does not return an MCP result that is over its output cap. It saves the
 // result to a file in its own project folder and tells the model to read that file
 // with the built-in tools, where notor-mcp can no longer apply `excludePaths` or attach
-// a warning (spike 07). The cap is a token limit and was not measured: a 45 KB result
-// passed and a 154 KB result did not. Everything here stays well below the size that
-// is known to pass.
+// a warning (spike 07). There are two caps, and a result has to stay under both:
+// 50,000 characters of text and 25,000 tokens (Claude Code's documented defaults).
+// Measured in a real session: a `list_vault` result of 47,629 characters came back,
+// and one of 50,703 characters was saved to a file. Everything here stays well below
+// both caps.
+
+/**
+ * Claude Code saves a text result that is longer than this to a file. The cap counts
+ * characters, so a limit that counts items has to leave room for long paths.
+ */
+export const CLAUDE_CODE_MAX_RESULT_CHARS = 50_000;
 
 /**
  * Largest `read_note` page, in UTF-8 bytes. Bytes rather than characters, because a
  * note in a script that takes three bytes per character also takes more tokens per
- * character.
+ * character. Checked in a real session: all 20 pages of a 467 KB note came back.
  */
 export const READ_PAGE_MAX_BYTES = 24_000;
 
@@ -26,11 +34,20 @@ export const SEARCH_LINE_LEAD_CHARS = 80;
 /** `search_vault`: the page ends early once the result reaches this many characters. */
 export const SEARCH_MAX_CHARS = 16_000;
 
-/** `list_vault`: items per page by default, and the most a call may ask for. */
+/**
+ * `list_vault`: items per page by default, and the most a call may ask for.
+ *
+ * The most was 500 until a real listing of 500 files came to 50,703 characters, about
+ * 100 per line, and Claude Code saved it to a file. At 200, a page stays under the cap
+ * as long as its lines average less than 250 characters.
+ */
 export const LIST_DEFAULT_LIMIT = 50;
-export const LIST_MAX_LIMIT = 500;
+export const LIST_MAX_LIMIT = 200;
 
-/** `get_backlinks`: paths returned by default, and the most a call may ask for. */
+/**
+ * `get_backlinks`: paths returned by default, and the most a call may ask for. Paths
+ * are shorter than `list_vault` lines: 500 real ones came to 14,101 characters.
+ */
 export const BACKLINKS_DEFAULT_LIMIT = 50;
 export const BACKLINKS_MAX_LIMIT = 500;
 

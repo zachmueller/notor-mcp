@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import { FakeVaultBackend } from "../backend/fake.js";
 import { BackendError } from "../backend/types.js";
 import { PathGate } from "../gate.js";
-import { READ_PAGE_MAX_BYTES, SEARCH_LINE_MAX_CHARS, SEARCH_MAX_CHARS } from "../limits.js";
+import {
+	CLAUDE_CODE_MAX_RESULT_CHARS, LIST_MAX_LIMIT, READ_PAGE_MAX_BYTES, SEARCH_LINE_MAX_CHARS, SEARCH_MAX_CHARS,
+} from "../limits.js";
 import { parsePrefix } from "../paths.js";
 import { runTool, type ToolContext, type ToolResult } from "./context.js";
 import { stripFrontmatter } from "./frontmatter.js";
@@ -118,6 +120,7 @@ describe("read_note", () => {
 			expect(result.blocks).toHaveLength(2);
 			const [body, note] = result.blocks as [string, string];
 			expect(Buffer.byteLength(body)).toBeLessThanOrEqual(READ_PAGE_MAX_BYTES);
+			expect(text(result).length).toBeLessThan(CLAUDE_CODE_MAX_RESULT_CHARS / 2);
 			joined += body;
 			pages++;
 			const next = /Continue with offset=(\d+)\./.exec(note);
@@ -380,6 +383,20 @@ describe("list_vault", () => {
 		]);
 		expect(paths(await listVault.run(ctx, { ...alphabetical, limit: 2, offset: 4 }))).toEqual(["ai/Self.md"]);
 		expect(text(await listVault.run(ctx, { path: "ai", offset: 9 }))).toContain("past the last one");
+	});
+
+	it("stays under Claude Code's output cap at the largest limit, with long paths", async () => {
+		// In a real vault, 500 recently modified files came to 50,703 characters, about
+		// 100 per line, and Claude Code saved the result to a file. These lines are 153.
+		const files: Record<string, string> = {};
+		for (let i = 0; i < 600; i++) files[`archive/${"long note name ".repeat(7)}${String(i).padStart(4, "0")}.md`] = "text\n";
+		const { ctx } = setup(files);
+		const result = await listVault.run(ctx, { recursive: true, limit: 100_000 });
+		const lines = text(result).split("\n");
+		expect(lines).toHaveLength(LIST_MAX_LIMIT + 1);
+		expect(lines[0]).toHaveLength(153);
+		expect(lines.at(-1)).toMatch(new RegExp(`^\\(\\d+ more not shown\\. Continue with offset=${LIST_MAX_LIMIT}\\.\\)$`));
+		expect(text(result).length).toBeLessThan(CLAUDE_CODE_MAX_RESULT_CHARS);
 	});
 
 	it("filters files by modified time, with an ISO time or a duration counted back from now", async () => {
