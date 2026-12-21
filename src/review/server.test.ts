@@ -1,0 +1,193 @@
+import { promises as fs } from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { FakeVaultBackend } from "../backend/fake.js";
+import { BackendError } from "../backend/types.js";
+import { MemoryChangeLog } from "../change-log.js";
+import { PathGate } from "../gate.js";
+import { parsePrefix } from "../paths.js";
+import { startReviewServer, type RunningReview } from "./server.js";
+import { createReview, readReview, type Review } from "./store.js";
+
+// The review server over real HTTP on loopback, without a browser.
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+	for (const c of cleanups.splice(0).reverse()) await c();
+});
+
+const TOKEN = "t".repeat(32);
+
+async function setup(options: { maxConfirmBytes?: number } = {}) {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "notor-mcp-review-server-test-"));
+	cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+	const reviewsDir = path.join(root, "reviews");
+	const backend = new FakeVaultBackend({ files: { "notes/A.md": "one\ntwo\nthree\n", "notes/B.md": "b\n" } });
+	const changeLog = new MemoryChangeLog();
+	const review = await createReview(reviewsDir, {
+		version: 1, status: "pending", createdAt: "2026-12-21T12:00:00.000Z", session: "s-test", vault: "test-vault", result: null,
+		notes: [
+			{ path: "notes/A.md", baseContent: "one\ntwo\nthree\n", baseHash: null, proposedContent: "ONE\ntwo\nTHREE\n" },
+			{ path: "notes/B.md", baseContent: "b\n", baseHash: null, proposedContent: "B\n" },
+			{ path: "notes/New.md", baseContent: null, baseHash: null, proposedContent: "# New\n" },
+		],
+	});
+	const deps = {
+		backend,
+		gate: new PathGate({ autoApprovePaths: [], excludePaths: [] }, backend),
+		changeLog,
+		log: () => {},
+	};
+	const running: RunningReview = await startReviewServer({ review, reviewsDir, deps, token: TOKEN, ...options });
+	cleanups.push(() => running.close());
+	const host = `127.0.0.1:${running.port}`;
+	const request = (
+		pathname: string,
+		{ method = "GET", headers = {}, body }: { method?: string; headers?: Record<string, string>; body?: string } = {},
+	) =>
+		new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
+			const req = http.request({ host: "127.0.0.1", port: running.port, path: pathname, method, headers: { Host: host, ...headers } }, (res) => {
+				let data = "";
+				res.setEncoding("utf8");
+				res.on("data", (d: string) => { data += d; });
+				res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: data }));
+			});
+			req.on("error", reject);
+			req.end(body);
+		});
+	const prefix = `/r/${TOKEN}/`;
+	const json = (body: unknown) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+	const load = async () => JSON.parse((await request(`${prefix}review.json`)).body) as { loadId: string; notes: Array<Record<string, unknown>> };
+	return { running, request, prefix, json, load, review, reviewsDir, backend, changeLog, host };
+}
+
+const refused = (host: string, port: number) =>
+	new Promise<boolean>((resolve) => {
+		const socket = net.connect({ host, port });
+		socket.once("connect", () => { socket.destroy(); resolve(false); });
+		socket.once("error", () => resolve(true));
+	});
+
+describe("the review server", () => {
+	it("listens on 127.0.0.1 only", async () => {
+		const { running } = await setup();
+		expect(running.url).toBe(`http://127.0.0.1:${running.port}/r/${TOKEN}/`);
+		expect(await refused("::1", running.port)).toBe(true);
+		const lan = Object.values(os.networkInterfaces()).flat().find((i) => i && i.family === "IPv4" && !i.internal);
+		if (lan) expect(await refused(lan.address, running.port)).toBe(true);
+	});
+
+	it("refuses any Host header but 127.0.0.1:<port>, before looking at the token", async () => {
+		const { request, prefix, running } = await setup();
+		expect((await request(prefix, { headers: { Host: `evil.example:${running.port}` } })).status).toBe(403);
+		expect((await request(prefix, { headers: { Host: `localhost:${running.port}` } })).status).toBe(403);
+		expect((await request(prefix, { headers: { Host: "127.0.0.1" } })).status).toBe(403);
+		expect((await request("/", { headers: { Host: "evil.example" } })).status).toBe(403);
+	});
+
+	it("answers 404 without the right token in the path", async () => {
+		const { request } = await setup();
+		for (const p of ["/", "/r/", `/r/${"x".repeat(32)}/`, `/r/${TOKEN.slice(1)}/`, `/?token=${TOKEN}`, `/x/${TOKEN}/`]) {
+			expect([p, (await request(p)).status]).toEqual([p, 404]);
+		}
+	});
+
+	it("serves the page with a strict CSP and a fresh nonce for CodeMirror's styles", async () => {
+		const { request, prefix } = await setup();
+		const one = await request(prefix);
+		const two = await request(prefix);
+		expect(one.status).toBe(200);
+		expect(one.headers["content-type"]).toBe("text/html; charset=utf-8");
+		const nonce = /data-nonce="([^"]+)"/.exec(one.body)?.[1] ?? "";
+		expect(nonce).toMatch(/^[A-Za-z0-9+/=]{20,}$/);
+		expect(one.headers["content-security-policy"]).toBe(
+			`default-src 'none'; script-src 'self'; style-src 'self' 'nonce-${nonce}'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+		);
+		expect(one.headers["content-security-policy"]).not.toContain("unsafe");
+		expect(two.body).not.toContain(nonce);
+		expect(one.headers["referrer-policy"]).toBe("no-referrer");
+		expect(one.headers["x-content-type-options"]).toBe("nosniff");
+		expect(one.headers["cache-control"]).toBe("no-store");
+		for (const [name, type] of [["page.js", "text/javascript"], ["page.css", "text/css"], ["review-bundle.js", "text/javascript"]]) {
+			const r = await request(`${prefix}${name}`);
+			expect([name, r.status, r.headers["content-type"]]).toEqual([name, 200, `${type}; charset=utf-8`]);
+		}
+		expect((await request(`${prefix}review-bundle.js`)).body).toContain("NotorReview");
+		expect((await request(`${prefix}../package.json`)).status).toBe(404);
+		expect((await request(`${prefix}nope`)).status).toBe(404);
+		expect((await request(prefix, { method: "POST" })).status).toBe(405);
+	});
+
+	it("redirects the page's address without its final slash, and says when Obsidian cannot be reached", async () => {
+		const { request, prefix, backend } = await setup();
+		const redirect = await request(prefix.slice(0, -1));
+		expect([redirect.status, redirect.headers.location]).toEqual([308, prefix]);
+		backend.unavailable = new BackendError("obsidian-not-running", "Obsidian is not running. Start it, then reload this page.");
+		const r = await request(`${prefix}review.json`);
+		expect([r.status, r.body]).toEqual([503, "Obsidian is not running. Start it, then reload this page."]);
+	});
+
+	it("gives the page each note's original and proposed text", async () => {
+		const { load, backend } = await setup();
+		backend.write("notes/B.md", "changed\n");
+		const data = await load();
+		expect(data.loadId).toMatch(/^[0-9a-f]{16}$/);
+		expect(data.notes).toEqual([
+			{ path: "notes/A.md", original: "one\ntwo\nthree\n", proposed: "ONE\ntwo\nTHREE\n", isNew: false, problem: null },
+			{ path: "notes/B.md", original: "b\n", proposed: "B\n", isNew: false, problem: expect.stringMatching(/changed on disk/) },
+			{ path: "notes/New.md", original: "", proposed: "# New\n", isNew: true, problem: null },
+		]);
+	});
+
+	it("takes Confirm only as a JSON POST from its own origin, for the notes it loaded", async () => {
+		const { request, prefix, json, load, running, backend } = await setup({ maxConfirmBytes: 1000 });
+		const { loadId } = await load();
+		const finals = ["ONE\ntwo\nTHREE\n", "B\n", "# New\n"];
+		expect((await request(`${prefix}confirm`)).status).toBe(405);
+		expect((await request(`${prefix}confirm`, { ...json({ loadId, finals }), headers: { "Content-Type": "text/plain" } })).status).toBe(415);
+		expect((await request(`${prefix}confirm`, { ...json({ loadId, finals }), headers: { "Content-Type": "application/json", Origin: "http://evil.example" } })).status).toBe(403);
+		expect((await request(`${prefix}confirm`, { ...json({ loadId, finals }), headers: { "Content-Type": "application/json", Origin: `http://localhost:${running.port}` } })).status).toBe(403);
+		expect((await request(`${prefix}confirm`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{" })).status).toBe(400);
+		expect((await request(`${prefix}confirm`, json({ loadId, finals: finals.slice(1) }))).status).toBe(400);
+		expect((await request(`${prefix}confirm`, json({ loadId, finals: [1, 2, 3] }))).status).toBe(400);
+		expect((await request(`${prefix}confirm`, json({ loadId: "stale", finals }))).status).toBe(409);
+		expect((await request(`${prefix}confirm`, json({ loadId, finals: ["x".repeat(2000), "", ""] }))).status).toBe(413);
+		expect(backend.writes).toEqual([]);
+	});
+
+	it("on Confirm writes what each editor shows, saves the result in the review file, and finishes", async () => {
+		const { request, prefix, json, load, running, backend, changeLog, review, reviewsDir, host } = await setup();
+		const { loadId } = await load();
+		// A: one chunk rejected; B: accepted as proposed; New: rejected.
+		const finals = ["ONE\ntwo\nthree\n", "B\n", ""];
+		const r = await request(`${prefix}confirm`, { ...json({ loadId, finals }), headers: { "Content-Type": "application/json", Origin: `http://${host}` } });
+		expect(r.status).toBe(200);
+		const body = JSON.parse(r.body) as { notes: Array<{ path: string; status: string; diff?: string }>; saveError: string | null };
+		expect(body.saveError).toBeNull();
+		expect(body.notes.map((n) => [n.path, n.status])).toEqual([["notes/A.md", "modified"], ["notes/B.md", "applied"], ["notes/New.md", "rejected"]]);
+		expect(body.notes[0]?.diff).toContain("-THREE\n+three");
+
+		const confirmed = await running.done;
+		expect(confirmed.status).toBe("confirmed");
+		const saved = (await readReview(reviewsDir, review.id)) as Review;
+		expect(saved.status).toBe("confirmed");
+		expect(saved.result?.notes).toEqual(body.notes);
+		expect(saved.notes).toEqual(review.notes);
+
+		expect(backend.writes).toEqual([{ path: "notes/A.md", content: "ONE\ntwo\nthree\n" }, { path: "notes/B.md", content: "B\n" }]);
+		expect(await backend.readNote("notes/New.md")).toBeNull();
+		expect(changeLog.entries.map((e) => [e.path, e.reviewId])).toEqual([["notes/A.md", review.id], ["notes/B.md", review.id]]);
+
+		expect((await request(`${prefix}confirm`, json({ loadId, finals }))).status).toBe(409);
+		expect(backend.writes).toHaveLength(2);
+	});
+
+	it("refuses to serve a review that is not pending", async () => {
+		const { review, reviewsDir, backend } = await setup();
+		const deps = { backend, gate: new PathGate({ autoApprovePaths: [], excludePaths: [] }, backend), changeLog: new MemoryChangeLog(), log: () => {} };
+		await expect(startReviewServer({ review: { ...review, status: "confirmed" }, reviewsDir, deps })).rejects.toThrow(/is confirmed, not pending/);
+	});
+});

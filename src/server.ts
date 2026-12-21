@@ -1,11 +1,14 @@
-// The MCP server: the read tools and the write tools, registered on an `McpServer`.
+// The MCP server: the read tools, the write tools and submit_for_review, registered on
+// an `McpServer`, with the staging contract in the server's `instructions`.
 //
-// The write tools apply under `autoApprovePaths` only, and refuse everywhere else.
-// Staging and review come in later steps.
+// The write tools apply under `autoApprovePaths` and stage everywhere else. While
+// anything is staged, every response ends with a reminder block, so that a staged edit
+// is never mistaken for a done one.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ZodRawShape } from "zod";
-import { runTool, type ToolContext, type ToolResult } from "./tools/context.js";
+import { stagedReminder } from "./staging.js";
+import { notice, runTool, type ToolContext, type ToolResult } from "./tools/context.js";
 import * as getBacklinks from "./tools/get-backlinks.js";
 import * as getOutlinks from "./tools/get-outlinks.js";
 import * as listVault from "./tools/list-vault.js";
@@ -13,6 +16,7 @@ import * as readFrontmatter from "./tools/read-frontmatter.js";
 import * as readNote from "./tools/read-note.js";
 import * as replaceInNote from "./tools/replace-in-note.js";
 import * as searchVault from "./tools/search-vault.js";
+import * as submitForReview from "./tools/submit-for-review.js";
 import * as updateFrontmatter from "./tools/update-frontmatter.js";
 import * as writeNote from "./tools/write-note.js";
 
@@ -26,14 +30,43 @@ interface Tool<Args> {
 	run(ctx: ToolContext, args: Args): Promise<ToolResult>;
 }
 
+/**
+ * What Claude Code shows at the start of a session even while the tools' schemas are
+ * not loaded (spike 07; design note, "The server also sends MCP `instructions`"). Keep
+ * it in step with the `CLAUDE.md` policy.
+ */
+export function serverInstructions(autoApprovePaths: readonly string[]): string {
+	const approved = autoApprovePaths.length > 0 ? autoApprovePaths.map((p) => `"${p}"`).join(", ") : "(none)";
+	return [
+		"notor-mcp is the only way to change notes in the user's Obsidian vault.",
+		`- Writes (write_note, replace_in_note, update_frontmatter) under ${approved} apply at once. Writes to any other note are STAGED: they are NOT applied, nothing is written to the vault, and the result says "NOT applied". A staged edit is not done until the user confirms it.`,
+		"- When the staged edits are ready, call submit_for_review. The user then reviews them in the browser and decides what is written. Staged edits that are not submitted are lost when the MCP restarts.",
+		"- read_note returns a note with staged edits as the edits leave it, with a separate warning; raw=true returns the file on disk.",
+		"- Never write to the vault with Bash (sed -i, cat >, cp, mv, rm) or any other tool, and never open or confirm a review page yourself.",
+	].join("\n");
+}
+
+export interface ServerOptions {
+	/** The `instructions` the server sends. */
+	instructions?: string;
+}
+
 const toContent = (result: ToolResult) => ({
 	content: result.blocks.map((text) => ({ type: "text" as const, text })),
 	...(result.isError ? { isError: true } : {}),
 });
 
 /** Build the server. The caller connects it to a transport. */
-export function createServer(ctx: ToolContext): McpServer {
-	const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
+export function createServer(ctx: ToolContext, options: ServerOptions = {}): McpServer {
+	const server = new McpServer(
+		{ name: SERVER_NAME, version: SERVER_VERSION },
+		options.instructions === undefined ? {} : { instructions: options.instructions },
+	);
+
+	const withReminder = (result: ToolResult): ToolResult => {
+		const staged = ctx.writes.staging.size;
+		return staged === 0 ? result : { ...result, blocks: [...result.blocks, notice([stagedReminder(staged)])] };
+	};
 
 	// The SDK validates the arguments against `inputSchema` before the handler runs,
 	// so `args` has the shape the tool's `run` declares.
@@ -41,7 +74,7 @@ export function createServer(ctx: ToolContext): McpServer {
 		server.registerTool(
 			tool.name,
 			{ description: tool.description, inputSchema: tool.inputSchema },
-			async (args: unknown) => toContent(await runTool(ctx, tool.name, () => tool.run(ctx, args as Args))),
+			async (args: unknown) => toContent(withReminder(await runTool(ctx, tool.name, () => tool.run(ctx, args as Args)))),
 		);
 	};
 
@@ -54,5 +87,6 @@ export function createServer(ctx: ToolContext): McpServer {
 	register(writeNote);
 	register(replaceInNote);
 	register(updateFrontmatter);
+	register(submitForReview);
 	return server;
 }

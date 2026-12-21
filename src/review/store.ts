@@ -1,0 +1,252 @@
+// Submitted reviews on disk: `<reviewsDir>/<id>.json`, one file per batch (design note,
+// "Staging is in-memory. Submitted reviews are on disk.").
+//
+// A review file is self-contained: the notes' paths, base and proposed content, its
+// status, and once confirmed the result per note. It outlives the session that wrote
+// it, so any later process can serve, apply or read it.
+//
+// - Ids are `r-` and four characters from [0-9a-z] (`r-7k2f`). They are unique across
+//   sessions because a new file is put in place with `link`, which fails when the name
+//   is taken, and a taken name is simply drawn again.
+// - Every write is atomic: the content goes to a temp file in the same folder first,
+//   which is then linked (new review) or renamed (update) into place. A reader never
+//   sees half a file.
+// - The files hold note text, so the folder is 0700 and the files are 0600, like the
+//   change log.
+
+import { randomBytes } from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+
+export const REVIEW_FILE_VERSION = 1;
+
+/** A review id as `submit_for_review` makes them. Checked before any id becomes a path. */
+export const REVIEW_ID = /^r-[0-9a-z]{4,12}$/;
+
+export interface ReviewNote {
+	/** Vault path in the indexed case. */
+	path: string;
+	/** The note on disk when its first edit was staged, or null for a create. */
+	baseContent: string | null;
+	baseHash: string | null;
+	proposedContent: string;
+}
+
+/**
+ * Per note, what Confirm did (design note, "Review result returned to Claude is per
+ * note"): `applied` as proposed, `modified` after the reviewer rejected or edited part
+ * of it, `rejected` with nothing written, `failed` with a reason.
+ */
+export type NoteStatus = "applied" | "modified" | "rejected" | "failed";
+
+export interface NoteResult {
+	path: string;
+	status: NoteStatus;
+	/** Why a note failed. */
+	reason?: string;
+	/** For `modified`: a unified diff from the proposed text to what was written. */
+	diff?: string;
+	/** Something to know about a note that was written (its change-log line is missing). */
+	warning?: string;
+}
+
+export interface ReviewResult {
+	confirmedAt: string;
+	notes: NoteResult[];
+}
+
+export interface Review {
+	version: typeof REVIEW_FILE_VERSION;
+	id: string;
+	status: "pending" | "confirmed";
+	createdAt: string;
+	/** The server process (session) that submitted it. */
+	session: string;
+	/** The vault the paths belong to. */
+	vault: string;
+	notes: ReviewNote[];
+	result: ReviewResult | null;
+}
+
+export class ReviewFileError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "ReviewFileError";
+	}
+}
+
+const ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+/** A fresh id. Not checked against the folder: `createReview` does that. */
+export function newReviewId(random: (n: number) => Buffer = randomBytes): string {
+	// 252 is the largest multiple of 36 below 256: bytes above it are dropped, so every
+	// character is equally likely.
+	let id = "";
+	while (id.length < 4) {
+		for (const byte of random(8)) {
+			if (byte < 252 && id.length < 4) id += ALPHABET[byte % 36];
+		}
+	}
+	return `r-${id}`;
+}
+
+export const reviewFile = (dir: string, id: string): string => {
+	if (!REVIEW_ID.test(id)) throw new ReviewFileError(`"${id}" is not a review id (they look like r-7k2f).`);
+	return path.join(dir, `${id}.json`);
+};
+
+const tempName = (dir: string, id: string) => path.join(dir, `.${id}.${randomBytes(6).toString("hex")}.part`);
+
+async function writeTemp(dir: string, id: string, review: Review): Promise<string> {
+	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+	const temp = tempName(dir, id);
+	await fs.writeFile(temp, `${JSON.stringify(review, null, "\t")}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+	return temp;
+}
+
+/**
+ * Save a new review under a fresh id and return it. `draft` is everything but the id.
+ * Tries a few ids, in case one is taken.
+ */
+export async function createReview(
+	dir: string,
+	draft: Omit<Review, "id">,
+	makeId: () => string = () => newReviewId(),
+): Promise<Review> {
+	for (let attempt = 0; attempt < 20; attempt++) {
+		const review: Review = { ...draft, id: makeId() };
+		const temp = await writeTemp(dir, review.id, review);
+		try {
+			await fs.link(temp, reviewFile(dir, review.id));
+			return review;
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+		} finally {
+			await fs.rm(temp, { force: true });
+		}
+	}
+	throw new ReviewFileError(`Could not find a free review id in ${dir}.`);
+}
+
+/** Replace a review file with a new version of the same review. */
+export async function saveReview(dir: string, review: Review): Promise<void> {
+	const temp = await writeTemp(dir, review.id, review);
+	try {
+		await fs.rename(temp, reviewFile(dir, review.id));
+	} finally {
+		await fs.rm(temp, { force: true });
+	}
+}
+
+const isString = (v: unknown): v is string => typeof v === "string";
+const isStringOrNull = (v: unknown): v is string | null => v === null || typeof v === "string";
+
+/** Read and check a review file. A missing file is null. */
+export async function readReview(dir: string, id: string): Promise<Review | null> {
+	const file = reviewFile(dir, id);
+	let text: string;
+	try {
+		text = await fs.readFile(file, "utf8");
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw e;
+	}
+	let raw: unknown;
+	try {
+		raw = JSON.parse(text);
+	} catch (e) {
+		throw new ReviewFileError(`${file} is not valid JSON: ${(e as Error).message}`);
+	}
+	return checkReview(raw, file, id);
+}
+
+function checkReview(raw: unknown, file: string, id: string): Review {
+	const bad = (what: string): never => {
+		throw new ReviewFileError(`${file} is not a notor-mcp review file: ${what}.`);
+	};
+	if (typeof raw !== "object" || raw === null) return bad("not an object");
+	const r = raw as Record<string, unknown>;
+	if (r["version"] !== REVIEW_FILE_VERSION) return bad(`version ${String(r["version"])}, expected ${REVIEW_FILE_VERSION}`);
+	if (r["id"] !== id) return bad(`its id is ${String(r["id"])}`);
+	if (r["status"] !== "pending" && r["status"] !== "confirmed") return bad(`unknown status ${String(r["status"])}`);
+	if (!isString(r["createdAt"]) || !isString(r["session"]) || !isString(r["vault"])) return bad("createdAt, session or vault is missing");
+	const notes = r["notes"];
+	if (!Array.isArray(notes) || notes.length === 0) return bad("it has no notes");
+	for (const [i, n] of notes.entries()) {
+		const note = n as Record<string, unknown>;
+		if (typeof n !== "object" || n === null || !isString(note["path"]) || !isStringOrNull(note["baseContent"]) ||
+			!isStringOrNull(note["baseHash"]) || !isString(note["proposedContent"])) {
+			bad(`note ${i + 1} is incomplete`);
+		}
+	}
+	if (r["result"] !== null && (typeof r["result"] !== "object" || !Array.isArray((r["result"] as Record<string, unknown>)["notes"]))) {
+		bad("its result is malformed");
+	}
+	return raw as Review;
+}
+
+// ── Which process serves a review ─────────────────────────────────────────────────
+//
+// While a review process serves a review, `<id>.serving.json` says where: its pid and
+// the page's URL (with the token). It is created exclusively, so two processes never
+// serve one review, and removed when the process exits. It is how `submit_for_review`
+// learns that the page is up, and how a test finds the URL without a browser.
+
+export interface Serving {
+	pid: number;
+	url: string;
+	startedAt: string;
+}
+
+export const servingFile = (dir: string, id: string) => reviewFile(dir, id).replace(/\.json$/, ".serving.json");
+
+/** The process serving a review, or null. A record left by a process that is gone is removed. */
+export async function readServing(dir: string, id: string, alive: (pid: number) => boolean = pidAlive): Promise<Serving | null> {
+	const file = servingFile(dir, id);
+	let serving: Serving;
+	try {
+		serving = JSON.parse(await fs.readFile(file, "utf8")) as Serving;
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+		// Half written by a process that is starting, or damaged: treat as not serving.
+		return null;
+	}
+	if (typeof serving.pid !== "number" || !alive(serving.pid)) {
+		await fs.rm(file, { force: true });
+		return null;
+	}
+	return serving;
+}
+
+/** Claim a review for this process. False when a live process already serves it. */
+export async function claimServing(dir: string, id: string, serving: Serving): Promise<boolean> {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const temp = tempName(dir, id);
+		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+		await fs.writeFile(temp, JSON.stringify(serving), { encoding: "utf8", mode: 0o600, flag: "wx" });
+		try {
+			await fs.link(temp, servingFile(dir, id));
+			return true;
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+		} finally {
+			await fs.rm(temp, { force: true });
+		}
+		// Taken. If its process is gone, `readServing` removes the record; then try once more.
+		if (await readServing(dir, id)) return false;
+	}
+	return false;
+}
+
+export async function releaseServing(dir: string, id: string): Promise<void> {
+	await fs.rm(servingFile(dir, id), { force: true });
+}
+
+export function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (e) {
+		return (e as NodeJS.ErrnoException).code === "EPERM";
+	}
+}

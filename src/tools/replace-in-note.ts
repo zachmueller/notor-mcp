@@ -14,11 +14,15 @@
 // - No check against what was last read: the matcher runs on the note as it is on
 //   disk, as the design note decides for immediate edits.
 // - The note is not opened in Obsidian afterwards.
+//
+// Outside `autoApprovePaths` the edits are staged instead: they are matched against the
+// note's overlay (or the note on disk, for its first staged edit), so a chain of edits
+// builds on itself, and nothing is written.
 
 import { z } from "zod";
 import { fail, isResult, type ToolContext, type ToolResult } from "./context.js";
 import { resilientIndexOf } from "./matcher.js";
-import { approvedNote, editWithRetry, resolvedNotice, withNotes } from "./write.js";
+import { editWithRetry, resolvedNotice, stagedCurrent, stageEdit, withNotes, writableNote } from "./write.js";
 
 export const name = "replace_in_note";
 export const description =
@@ -86,37 +90,52 @@ export async function run(ctx: ToolContext, args: ReplaceInNoteArgs): Promise<To
 		}
 	}
 
-	const note = await approvedNote(ctx, args.path);
+	const note = await writableNote(ctx, args.path);
 	if (isResult(note)) return note;
 	const notes = resolvedNotice(args.path, note.path);
-	if (!note.exists) return fail(`Note not found: ${note.path}`);
+	const mismatch = (result: Extract<ApplyChanges, { ok: false }>, nothing: string) => {
+		const preview = result.oldText.length > 80 ? `${result.oldText.slice(0, 80)}...` : result.oldText;
+		return fail(
+			result.reason === "not_unique"
+				? `Edit ${result.edit} matched ${result.count} locations in ${note.path}. Add surrounding context (2–4 lines) so it matches exactly one place. ${nothing} The text to find was: "${preview}"`
+				: `Edit ${result.edit} did not match any text in ${note.path}. ${nothing} Read the note again with read_note to see its current text. The text to find was: "${preview}"`,
+		);
+	};
+	const noOpWarning = (noOps: number[]) =>
+		noOps.length > 0
+			? ` ⚠️ Edit(s) ${noOps.join(", ")} were no-ops (the find and replacement text were identical) — those edits did NOT change the note.`
+			: "";
+	const count = (noOps: number[]) => {
+		const n = args.changes.length - noOps.length;
+		return `${n} replacement${n === 1 ? "" : "s"}`;
+	};
 
+	if (note.decision === "gated") {
+		return ctx.writes.staging.exclusive(note.path, async () => {
+			const from = await stagedCurrent(ctx, note);
+			if (isResult(from)) return from;
+			const result = applyChanges(from.current, args.changes);
+			if (!result.ok) return mismatch(result, "No changes were staged.");
+			if (result.text === from.current) {
+				return withNotes(`No change: the edits leave ${note.path} as it is. Nothing was staged or written.${noOpWarning(result.noOps)}`, notes);
+			}
+			const staged = stageEdit(ctx, note.path, from.current, from.base, result.text, count(result.noOps), notes);
+			return { ...staged, blocks: [`${staged.blocks[0]}${noOpWarning(result.noOps)}`, ...staged.blocks.slice(1)] };
+		});
+	}
+
+	if (!note.exists) return fail(`Note not found: ${note.path}`);
 	let noOps: number[] = [];
 	const outcome = await editWithRetry(ctx, name, note.path, (base) => {
 		const result = applyChanges(base, args.changes);
-		if (!result.ok) {
-			const preview = result.oldText.length > 80 ? `${result.oldText.slice(0, 80)}...` : result.oldText;
-			return fail(
-				result.reason === "not_unique"
-					? `Edit ${result.edit} matched ${result.count} locations in ${note.path}. Add surrounding context (2–4 lines) so it matches exactly one place. No changes were applied. The text to find was: "${preview}"`
-					: `Edit ${result.edit} did not match any text in ${note.path}. No changes were applied. Read the note again with read_note to see its current text. The text to find was: "${preview}"`,
-			);
-		}
+		if (!result.ok) return mismatch(result, "No changes were applied.");
 		noOps = result.noOps;
 		return { next: result.text };
 	});
 	if (isResult(outcome)) return outcome;
 
-	const noOpWarning =
-		noOps.length > 0
-			? ` ⚠️ Edit(s) ${noOps.join(", ")} were no-ops (the find and replacement text were identical) — those edits did NOT change the note.`
-			: "";
 	if (outcome.status === "unchanged") {
-		return withNotes(`No change: the edits leave ${note.path} as it is. Nothing was written.${noOpWarning}`, [...notes, ...outcome.notes]);
+		return withNotes(`No change: the edits leave ${note.path} as it is. Nothing was written.${noOpWarning(noOps)}`, [...notes, ...outcome.notes]);
 	}
-	const applied = args.changes.length - noOps.length;
-	return withNotes(
-		`Applied ${applied} replacement${applied === 1 ? "" : "s"} to ${note.path}${noOpWarning}`,
-		[...notes, ...outcome.notes],
-	);
+	return withNotes(`Applied ${count(noOps)} to ${note.path}${noOpWarning(noOps)}`, [...notes, ...outcome.notes]);
 }

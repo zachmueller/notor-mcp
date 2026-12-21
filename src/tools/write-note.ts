@@ -17,11 +17,16 @@
 // comes out byte for byte the same.
 //
 // Unlike Notor, the note is not opened in Obsidian afterwards.
+//
+// Outside `autoApprovePaths` the write is staged. A create stages a new note. An
+// overwrite follows the same rule as above, against the text `read_note` returns for
+// the note: the overlay when it has staged edits (decided 2026-12-21), the disk
+// otherwise.
 
 import { z } from "zod";
 import { fail, isResult, type ToolContext, type ToolResult } from "./context.js";
 import { stripFrontmatter } from "./frontmatter.js";
-import { afterApply, approvedNote, noteFlag, openAndDirtyMessage, resolvedNotice, withNotes } from "./write.js";
+import { afterApply, noteFlag, openAndDirtyMessage, resolvedNotice, stagedCurrent, stageEdit, withNotes, writableNote } from "./write.js";
 
 export const name = "write_note";
 export const description =
@@ -40,10 +45,47 @@ export interface WriteNoteArgs {
 /** The part of a note that `read_note` leaves out by default: its frontmatter block. */
 const frontmatterPrefix = (text: string) => text.slice(0, text.length - stripFrontmatter(text).length);
 
+const notReadMessage = (path: string) =>
+	`Nothing was written. write_note replaces the whole of ${path}, and it has not been read in this session. ` +
+	`Read it with read_note first, or change part of it with replace_in_note.`;
+
+const staleMessage = (path: string) =>
+	`Nothing was written. ${path} has changed since it was last read in this session. ` +
+	`Read it again with read_note, then retry with content based on what it says now.`;
+
+/** The new content, with the note's frontmatter kept when the content has none. */
+function withKeptFrontmatter(base: string, content: string, notes: string[]): string {
+	const keep = frontmatterPrefix(base);
+	if (keep !== "" && frontmatterPrefix(content) === "") {
+		notes.push("The new content had no frontmatter, so the note's existing frontmatter was kept.");
+		return keep + content;
+	}
+	return content;
+}
+
 export async function run(ctx: ToolContext, args: WriteNoteArgs): Promise<ToolResult> {
-	const note = await approvedNote(ctx, args.path, { resolveNames: false });
+	const note = await writableNote(ctx, args.path, { resolveNames: false });
 	if (isResult(note)) return note;
 	const notes = resolvedNotice(args.path, note.path);
+
+	if (note.decision === "gated") {
+		return ctx.writes.staging.exclusive(note.path, async () => {
+			const overlay = ctx.writes.staging.get(note.path);
+			if (!note.exists && !overlay) {
+				return stageEdit(ctx, note.path, null, null, args.content, `a new note (${args.content.length} characters)`, notes);
+			}
+			const from = await stagedCurrent(ctx, note);
+			if (isResult(from)) return from;
+			const seen = ctx.writes.reads.get(note.path);
+			if (seen === undefined) return fail(notReadMessage(note.path));
+			if (seen !== from.current) return fail(staleMessage(note.path));
+			const next = withKeptFrontmatter(from.current, args.content, notes);
+			if (next === from.current) {
+				return withNotes(`No change: ${note.path} already has this content${overlay ? " in its staged version" : ""}. Nothing was staged or written.`, notes);
+			}
+			return stageEdit(ctx, note.path, from.current, from.base, next, `a new version (${next.length} characters)`, notes);
+		});
+	}
 
 	if (!note.exists) {
 		const created = await ctx.backend.createNote(note.path, args.content);
@@ -58,29 +100,16 @@ export async function run(ctx: ToolContext, args: WriteNoteArgs): Promise<ToolRe
 	}
 
 	const seen = ctx.writes.reads.get(note.path);
-	if (seen === undefined) {
-		return fail(
-			`Nothing was written. write_note replaces the whole of ${note.path}, and it has not been read in this session. ` +
-				`Read it with read_note first, or change part of it with replace_in_note.`,
-		);
-	}
+	if (seen === undefined) return fail(notReadMessage(note.path));
 	const current = await ctx.backend.readNote(note.path);
 	if (current === null) return fail(`Note not found: ${note.path}`);
 	if (!current.validUtf8) {
 		return fail(`Nothing was written. ${note.path} holds bytes that are not valid UTF-8, and notor-mcp does not edit such a note.`);
 	}
-	const staleMessage =
-		`Nothing was written. ${note.path} has changed since it was last read in this session. ` +
-		`Read it again with read_note, then retry with content based on what it says now.`;
-	if (current.content !== seen) return fail(staleMessage);
+	if (current.content !== seen) return fail(staleMessage(note.path));
 
 	const base = current.content;
-	let next = args.content;
-	const keep = frontmatterPrefix(base);
-	if (keep !== "" && frontmatterPrefix(next) === "") {
-		next = keep + next;
-		notes.push("The new content had no frontmatter, so the note's existing frontmatter was kept.");
-	}
+	const next = withKeptFrontmatter(base, args.content, notes);
 	if (next === base) return withNotes(`No change: ${note.path} already has this content. Nothing was written.`, notes);
 
 	const result = await ctx.backend.applyNote(note.path, base, next);
@@ -90,7 +119,7 @@ export async function run(ctx: ToolContext, args: WriteNoteArgs): Promise<ToolRe
 			notes.push(...(await afterApply(ctx, name, note.path, base, next, result)));
 			return withNotes(`Note updated: ${note.path} (${next.length} characters)`, notes);
 		case "stale":
-			return fail(staleMessage);
+			return fail(staleMessage(note.path));
 		case "open-and-dirty":
 			return fail(
 				`${openAndDirtyMessage(note.path, result)} write_note replaces the whole note, so it would drop that typing. ` +

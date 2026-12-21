@@ -8,10 +8,12 @@
 // A key named in both `set` and `remove` is refused (as built in step 4, to confirm):
 // Notor sets it and then removes it, the spike's splice kept it set, and either way one
 // half of the request is silently dropped.
+//
+// Outside `autoApprovePaths` the same splice runs on the note's overlay and is staged.
 
 import { z } from "zod";
 import { fail, isResult, type ToolContext, type ToolResult } from "./context.js";
-import { approvedNote, editWithRetry, resolvedNotice, withNotes } from "./write.js";
+import { editWithRetry, resolvedNotice, stagedCurrent, stageEdit, withNotes, writableNote } from "./write.js";
 import { SpliceError, yamlSplice } from "./yaml-splice.js";
 
 export const name = "update_frontmatter";
@@ -44,27 +46,41 @@ export async function run(ctx: ToolContext, args: UpdateFrontmatterArgs): Promis
 		return fail(`Nothing was written. ${both.map((k) => `"${k}"`).join(", ")} is in both 'set' and 'remove'. Name each key in only one of them.`);
 	}
 
-	const note = await approvedNote(ctx, args.path);
+	const note = await writableNote(ctx, args.path);
 	if (isResult(note)) return note;
 	const notes = resolvedNotice(args.path, note.path);
-	if (!note.exists) return fail(`Note not found: ${note.path}`);
 
 	const op = { set: set ?? {}, remove: remove ?? [] };
-	const outcome = await editWithRetry(ctx, name, note.path, (base) => {
+	const splice = (base: string, nothing: string) => {
 		try {
 			return { next: yamlSplice(base, op) };
 		} catch (e) {
-			if (e instanceof SpliceError) return fail(`Nothing was written to ${note.path}. ${e.message}`);
+			if (e instanceof SpliceError) return fail(`${nothing} ${e.message}`);
 			throw e;
 		}
-	});
+	};
+	const parts: string[] = [];
+	if (Object.keys(op.set).length > 0) parts.push(`set ${plural(Object.keys(op.set).length, "property", "properties")}`);
+	if (op.remove.length > 0) parts.push(`removed ${plural(op.remove.length, "property", "properties")}`);
+
+	if (note.decision === "gated") {
+		return ctx.writes.staging.exclusive(note.path, async () => {
+			const from = await stagedCurrent(ctx, note);
+			if (isResult(from)) return from;
+			const spliced = splice(from.current, `Nothing was staged for ${note.path}.`);
+			if (isResult(spliced)) return spliced;
+			if (spliced.next === from.current) {
+				return withNotes(`No change: the frontmatter of ${note.path} already says that. Nothing was staged or written.`, notes);
+			}
+			return stageEdit(ctx, note.path, from.current, from.base, spliced.next, `a frontmatter change (${parts.join(", ")})`, notes);
+		});
+	}
+
+	if (!note.exists) return fail(`Note not found: ${note.path}`);
+	const outcome = await editWithRetry(ctx, name, note.path, (base) => splice(base, `Nothing was written to ${note.path}.`));
 	if (isResult(outcome)) return outcome;
 	if (outcome.status === "unchanged") {
 		return withNotes(`No change: the frontmatter of ${note.path} already says that. Nothing was written.`, [...notes, ...outcome.notes]);
 	}
-
-	const parts: string[] = [];
-	if (op.set && Object.keys(op.set).length > 0) parts.push(`set ${plural(Object.keys(op.set).length, "property", "properties")}`);
-	if (op.remove.length > 0) parts.push(`removed ${plural(op.remove.length, "property", "properties")}`);
 	return withNotes(`Updated frontmatter on ${note.path}: ${parts.join(", ")}`, [...notes, ...outcome.notes]);
 }

@@ -2,8 +2,11 @@
 
 import { BackendError, type VaultBackend } from "../backend/types.js";
 import type { ChangeLog } from "../change-log.js";
-import type { GateDecision, PathGate } from "../gate.js";
+import type { CheckOptions, GateDecision, PathGate } from "../gate.js";
+import { canonicalise } from "../paths.js";
 import type { Logger } from "../log.js";
+import type { ReviewLauncher } from "../review/launch.js";
+import { StagingArea, type Overlay } from "../staging.js";
 import { ReadTracker } from "./read-tracker.js";
 
 /** What the write tools share for the life of the server. */
@@ -11,6 +14,8 @@ export interface WriteState {
 	changeLog: ChangeLog;
 	/** What this session has read of each note. */
 	reads: ReadTracker;
+	/** Gated writes that are staged and not yet submitted. */
+	staging: StagingArea;
 	/** Wait for Obsidian's next autosave, after a write was refused for unsaved typing. */
 	waitForAutosave: () => Promise<void>;
 	/** Whether a missing `view.dirty` has been logged yet (once per session). */
@@ -27,7 +32,7 @@ export function newWriteState(
 	changeLog: ChangeLog,
 	waitForAutosave: () => Promise<void> = () => new Promise((resolve) => setTimeout(resolve, AUTOSAVE_WAIT_MS)),
 ): WriteState {
-	return { changeLog, reads: new ReadTracker(), waitForAutosave, flagMissingLogged: false };
+	return { changeLog, reads: new ReadTracker(), staging: new StagingArea(), waitForAutosave, flagMissingLogged: false };
 }
 
 export interface ToolContext {
@@ -35,6 +40,8 @@ export interface ToolContext {
 	gate: PathGate;
 	log: Logger;
 	writes: WriteState;
+	/** Saves submitted batches and starts the review process. */
+	reviews: ReviewLauncher;
 }
 
 /**
@@ -86,6 +93,31 @@ export async function existingNote(ctx: ToolContext, input: string): Promise<Pas
 	if (decision.decision === "excluded" || decision.decision === "refused") return fail(decision.message);
 	if (!decision.exists) return fail(`Note not found: ${decision.path}`);
 	return decision;
+}
+
+/**
+ * A path that names a staged note as written is not tried as a name: otherwise a
+ * staged create (not on disk, so not in the index) could resolve to an existing note
+ * of the same name elsewhere.
+ */
+export function gateOptionsFor(ctx: ToolContext, input: string, options: CheckOptions = {}): CheckOptions {
+	const lexical = canonicalise(input, "note");
+	return lexical.ok && ctx.writes.staging.get(lexical.path) ? { ...options, resolveNames: false } : options;
+}
+
+/**
+ * The same for a tool that reads a note's staged version: a note that exists only as a
+ * staged create passes too. Returns the decision and the note's overlay, if any.
+ */
+export async function readableNote(
+	ctx: ToolContext,
+	input: string,
+): Promise<{ path: string; exists: boolean; overlay: Overlay | undefined } | ToolResult> {
+	const decision = await ctx.gate.checkNote(input, gateOptionsFor(ctx, input));
+	if (decision.decision === "excluded" || decision.decision === "refused") return fail(decision.message);
+	const overlay = decision.decision === "gated" ? ctx.writes.staging.get(decision.path) : undefined;
+	if (!decision.exists && !overlay) return fail(`Note not found: ${decision.path}`);
+	return { path: overlay?.path ?? decision.path, exists: decision.exists, overlay };
 }
 
 /** The same for a folder. */

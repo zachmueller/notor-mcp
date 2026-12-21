@@ -36,6 +36,11 @@ describe("changeLine", () => {
 		expect(line.diff).toContain("+new\n");
 	});
 
+	it("records the review a write came from", () => {
+		const line = JSON.parse(changeLine({ tool: "review", path: "notes/n.md", before: "a", after: "b", reviewId: "r-7k2f" }, "s-1", time));
+		expect([line.tool, line.reviewId]).toEqual(["review", "r-7k2f"]);
+	});
+
 	it("is one line, whatever the note holds", () => {
 		const line = changeLine({ tool: "write_note", path: "ai/n.md", before: "x\r\ny", after: "\u2028z\n" }, "s", time);
 		expect(line.includes("\n")).toBe(false);

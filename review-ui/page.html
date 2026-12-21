@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<title>notor-mcp review</title>
+	<link rel="stylesheet" href="page.css">
+</head>
+<body data-nonce="__NONCE__">
+	<header>
+		<h1 id="title">notor-mcp review</h1>
+		<span id="status" role="status"></span>
+		<button id="confirm" disabled>Confirm</button>
+	</header>
+	<main>
+		<p class="help">
+			Each highlighted chunk is a proposed change. <b>Accept</b> keeps it, <b>Reject</b> puts the original back, and
+			you can edit the text directly. Changes on neighbouring lines share one chunk. <b>Confirm</b> writes every note
+			exactly as shown: a chunk you did not decide is kept as proposed.
+		</p>
+		<div id="notes"></div>
+		<section id="result" hidden></section>
+	</main>
+	<script src="review-bundle.js"></script>
+	<script src="page.js"></script>
+</body>
+</html>

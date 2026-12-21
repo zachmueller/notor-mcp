@@ -5,8 +5,11 @@ An MCP server that lets [Claude Code](https://claude.com/claude-code) keep an
 review step for anything outside the folders you trust it with.
 
 > **Status:** early development. The read tools work (`read_note`, `search_vault`,
-> `list_vault`, `read_frontmatter`, `get_backlinks`, `get_outlinks`). Nothing writes
-> to the vault yet: the write tools, staging and the review page are not built.
+> `list_vault`, `read_frontmatter`, `get_backlinks`, `get_outlinks`), and so do the
+> write tools (`write_note`, `replace_in_note`, `update_frontmatter`). Writes outside
+> approved paths are staged, and `submit_for_review` opens a bare-bones review page.
+> Not built yet: reporting a review's result back to Claude, rebasing a note that
+> changed on disk, reopening or discarding reviews, and `move_note`.
 
 ## Idea
 
@@ -39,10 +42,17 @@ The server reads `~/.notor-mcp/config.json`, or the file named by `--config <pat
 {
   "vault": "my-vault",                 // the vault's name as Obsidian shows it
   "obsidianBin": "/Applications/Obsidian.app/Contents/MacOS/obsidian-cli",
-  "autoApprovePaths": ["ai/"],         // writes here will apply at once
-  "excludePaths": []                   // folders the server acts as if do not exist
+  "autoApprovePaths": ["ai/"],         // writes here apply at once; elsewhere they are staged
+  "excludePaths": [],                  // folders the server acts as if do not exist
+  "changeLog": "~/.notor-mcp/changes.jsonl",
+  "reviewsDir": "~/.notor-mcp/reviews",
+  "review": { "openBrowser": true }    // open the review page when a batch is submitted
 }
 ```
+
+A submitted batch is saved as `<reviewsDir>/<id>.json` and served by a separate
+process on `127.0.0.1`. `notor-mcp review <id>` (that is,
+`node dist/index.js review <id>`) serves a pending review again.
 
 Register it in Claude Code with:
 
@@ -58,7 +68,12 @@ npm run build      # tsc -> dist/
 npm test           # vitest
 npm run typecheck
 NOTOR_SMOKE_VAULT=<scratch> npm run smoke   # the built server against the real CLI
+npm run build:review-bundle                 # after a CodeMirror upgrade only
 ```
+
+The review page (`review-ui/`) has no build step. Its one bundled script,
+`review-ui/review-bundle.js`, is committed and only needs rebuilding when CodeMirror
+is upgraded.
 
 `npm test` needs no Obsidian: it runs against an in-memory vault. The smoke test does.
 It needs a disposable vault that is open in Obsidian, works only inside a

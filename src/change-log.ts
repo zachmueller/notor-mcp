@@ -2,8 +2,8 @@
 // "Change log, no git commits"). Default `~/.notor-mcp/changes.jsonl`.
 //
 // Each line has the time, the session, the tool, the path, the SHA-256 of the note
-// before and after (`null` before a create), the review it came from (`null` until
-// reviews exist), and a unified diff. Each line is written with one append call, so
+// before and after (`null` before a create), the review it came from (`null` for an
+// immediate write), and a unified diff. Each line is written with one append call, so
 // concurrent sessions and review processes do not interleave. The file holds note
 // text, so it is created with mode 0600.
 
@@ -19,6 +19,8 @@ export interface ChangeEntry {
 	/** The note before the write, or null for a create. */
 	before: string | null;
 	after: string;
+	/** The review whose Confirm applied it, or absent for an immediate write. */
+	reviewId?: string;
 }
 
 export interface ChangeLog {
@@ -45,7 +47,7 @@ export function changeLine(entry: ChangeEntry, session: string, time: Date): str
 		path: entry.path,
 		beforeHash: entry.before === null ? null : sha256(entry.before),
 		afterHash: sha256(entry.after),
-		reviewId: null,
+		reviewId: entry.reviewId ?? null,
 		diff,
 	});
 }

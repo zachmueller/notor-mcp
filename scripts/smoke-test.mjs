@@ -14,9 +14,12 @@
 // - Everything it creates is inside `notor-mcp-spike/` in that vault, plus temp folders
 //   under os.tmpdir(), and all of it is deleted at the end.
 // - Besides the fixtures (written straight to the vault's folder) and the cleanup, the
-//   only writes are the server's own, into `notor-mcp-spike/smoke/approved/`, the one
-//   folder its config approves. Its change log goes to a temp file, never to
-//   ~/.notor-mcp/.
+//   only writes are the server's own: immediate ones into `notor-mcp-spike/smoke/approved/`,
+//   the one folder its config approves, and the ones a review confirms, into
+//   `notor-mcp-spike/smoke/staged/`. Its change log and its reviews go to temp files,
+//   never to ~/.notor-mcp/.
+// - The review process that submit_for_review starts is told not to open a browser.
+//   Confirm is sent to it over HTTP, the way the page sends it.
 // - The unsaved-typing checks open notes of the scratch vault in its window and type
 //   into them with editor transactions, as spike 09 did, and close the tabs again.
 //
@@ -27,6 +30,7 @@
 // The CLI client hangs on about 1 call in 400, so a few of them should hit it.
 
 import { promises as fs } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -153,6 +157,11 @@ const notes = {
 	"approved/Crlf.md": "one\r\ntwo\r\nthree\r\n",
 	"approved/Typing.md": Array.from({ length: 8 }, (_, i) => `line ${i + 1}\n`).join(""),
 	"approved/Overwrite.md": "old text\n",
+	// For staging and review: outside the approved folder.
+	"staged/Edit.md": "# Edit\n\nFirst line.\n\nSecond line.\n",
+	"staged/Fm.md": "---\n# a comment\nstatus: draft\n---\nbody\n",
+	"staged/Reject.md": "keep me\n",
+	"staged/Stale.md": "stale base\n",
 };
 
 const tmpBase = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "notor-mcp-smoke-")));
@@ -208,7 +217,20 @@ async function writeFixtures() {
 	);
 }
 
+/** Stop any review process that is still serving (only if a check failed on the way). */
+async function stopReviewProcesses() {
+	const dir = baseConfig.reviewsDir;
+	for (const name of await fs.readdir(dir).catch(() => [])) {
+		if (!name.endsWith(".serving.json")) continue;
+		const { pid } = JSON.parse(await fs.readFile(path.join(dir, name), "utf8").catch(() => "{}"));
+		if (typeof pid === "number") {
+			try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+		}
+	}
+}
+
 async function cleanup() {
+	await stopReviewProcesses();
 	// The links first, directly, so that nothing walks through them.
 	for (const link of ["linked-excluded", "linked-open"]) {
 		await fs.unlink(path.join(root, DIR, link)).catch(() => {});
@@ -258,6 +280,7 @@ const baseConfig = {
 	excludePaths: [`${DIR}/excluded/`, `${DIR}/Linked-Excluded`],
 	changeLog,
 	reviewsDir: path.join(tmpBase, "reviews"),
+	review: { openBrowser: false },
 };
 
 // ── Write tools ───────────────────────────────────────────────────────────────────
@@ -288,6 +311,191 @@ async function openNote(rel) {
 }
 const changeLines = async () =>
 	(await fs.readFile(changeLog, "utf8").catch(() => "")).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+
+// ── Staging, submit_for_review, and Confirm in the review process ─────────────────
+
+const S = `${DIR}/staged`;
+const STAGED = /^NOT applied — call submit_for_review\. /;
+const REMINDER = /^\[notor-mcp\] (\d+) notes? staged, not submitted/;
+const reminderCount = (r) => Number(r.blocks.map((b) => REMINDER.exec(b)?.[1]).find(Boolean) ?? 0);
+
+/** A request to the review process, with full control over the Host header. */
+function httpRequest(url, { method = "GET", headers = {}, body } = {}) {
+	const u = new URL(url);
+	return new Promise((resolve, reject) => {
+		const req = http.request({ host: u.hostname, port: u.port, path: u.pathname, method, headers: { Host: u.host, ...headers } }, (res) => {
+			let data = "";
+			res.setEncoding("utf8");
+			res.on("data", (d) => { data += d; });
+			res.on("end", () => resolve({ status: res.statusCode, body: data, headers: res.headers }));
+		});
+		req.on("error", reject);
+		req.end(body);
+	});
+}
+
+async function stagingChecks({ call }) {
+	let r;
+	const before = Object.fromEntries(await Promise.all(["Edit", "Fm", "Reject", "Stale"].map(async (n) => [n, await disk(`${S}/${n}.md`)])));
+	const changesBefore = (await changeLines()).length;
+
+	// ── Staging: nothing is written, chained edits build on each other ──────────
+	r = await call("replace_in_note", { path: `${S}/Edit`, changes: [{ old_text: "First line.", new_text: "First line, edited." }] });
+	const r2 = await call("replace_in_note", { path: `${S}/Edit`, changes: [{ old_text: "First line, edited.\n\nSecond line.", new_text: "First line, edited.\n\nSecond line, edited." }] });
+	check(
+		"replace_in_note outside autoApprovePaths is staged: NOT applied, nothing on disk changes, and a second edit builds on the first",
+		STAGED.test(r.text) && STAGED.test(r2.text) && r2.text.includes("(2 staged edits in all)") && (await disk(`${S}/Edit.md`)) === before.Edit,
+		j([r.blocks[0].slice(0, 90), r2.blocks[0].slice(0, 120)]),
+	);
+	check("...and the response ends with the staged reminder", reminderCount(r2) === 1 && REMINDER.test(r2.blocks.at(-1)), j(r2.blocks.at(-1)));
+
+	r = await call("read_note", { path: `${S}/Edit` });
+	check(
+		"read_note returns the staged version, with the NOT-applied warning in a separate block",
+		r.blocks[0].startsWith("[notor-mcp] ⚠ This text includes 2 staged edits NOT yet applied") &&
+			r.blocks[1] === "# Edit\n\nFirst line, edited.\n\nSecond line, edited.\n",
+		j(r.blocks.slice(0, 2)),
+	);
+	r = await call("read_note", { path: `${S}/Edit`, raw: true });
+	check("read_note raw=true returns the file on disk", r.blocks[1] === before.Edit && /This is the file on disk/.test(r.blocks[0]), j(r.blocks.slice(0, 2)));
+
+	r = await call("update_frontmatter", { path: `${S}/Fm`, set: { status: "final" } });
+	const fm = await call("read_frontmatter", { path: `${S}/Fm` });
+	check(
+		"update_frontmatter is staged too, and read_frontmatter shows the staged properties while the disk keeps the old ones",
+		STAGED.test(r.text) && j(JSON.parse(fm.blocks[1])) === j({ status: "final" }) && (await disk(`${S}/Fm.md`)) === before.Fm,
+		j([r.blocks[0].slice(0, 80), fm.blocks]),
+	);
+
+	r = await call("write_note", { path: `${S}/New note`, content: "# New note\n\nStaged, then confirmed.\n" });
+	check(
+		"write_note to a new note outside autoApprovePaths is staged and not created",
+		STAGED.test(r.text) && r.text.includes("a new note") && !(await exists(`${S}/New note.md`)) && reminderCount(r) === 3,
+		j(r.blocks),
+	);
+
+	await call("replace_in_note", { path: `${S}/Reject`, changes: [{ old_text: "keep me", new_text: "change me" }] });
+	await call("replace_in_note", { path: `${S}/Stale`, changes: [{ old_text: "stale base", new_text: "staged on a base that will change" }] });
+	r = await call("list_vault", { path: S });
+	check("every response carries the reminder while anything is staged, also a read-only tool's", reminderCount(r) === 5, j(r.blocks.at(-1)));
+
+	// The user changes one note on disk after its edit was staged.
+	await fs.writeFile(path.join(root, S, "Stale.md"), "the user changed this\n");
+
+	// ── submit_for_review ────────────────────────────────────────────────────────
+	r = await call("submit_for_review", {});
+	const id = /^Submitted for review as (r-[0-9a-z]{4}): 5 notes\./.exec(r.blocks[0])?.[1];
+	check(
+		"submit_for_review returns a review id at once and nothing is staged afterwards",
+		!!id && !r.isError && reminderCount(r) === 0 && /no browser was opened/.test(r.text) && !/http:/.test(r.text),
+		`${r.ms} ms; ${j(r.blocks)}`,
+	);
+	if (!id) return;
+	const review = JSON.parse(await fs.readFile(path.join(baseConfig.reviewsDir, `${id}.json`), "utf8"));
+	const mode = (await fs.stat(path.join(baseConfig.reviewsDir, `${id}.json`))).mode & 0o777;
+	check(
+		"the review file holds the batch: paths, bases and proposals, pending, 0600",
+		review.status === "pending" && review.notes.length === 5 && mode === 0o600 &&
+			review.notes.find((n) => n.path === `${S}/New note.md`)?.baseContent === null &&
+			review.notes.find((n) => n.path === `${S}/Edit.md`)?.baseContent === before.Edit,
+		j(review.notes.map((n) => n.path)),
+	);
+	r = await call("read_note", { path: `${S}/Edit` });
+	check("after submit, read_note shows the disk again", r.blocks[0] === before.Edit && reminderCount(r) === 0, j(r.blocks));
+
+	const serving = JSON.parse(await fs.readFile(path.join(baseConfig.reviewsDir, `${id}.serving.json`), "utf8"));
+	const url = serving.url;
+	const port = new URL(url).port;
+	let alive = true;
+	try { process.kill(serving.pid, 0); } catch { alive = false; }
+	check("a detached review process serves the page on 127.0.0.1 and has said where", alive && url.startsWith(`http://127.0.0.1:${port}/r/`), scrub(url.replace(/\/r\/[^/]+\//, "/r/<token>/")));
+
+	// ── The review server's guards, against the real process ────────────────────
+	const statuses = [
+		(await httpRequest(url, { headers: { Host: `localhost:${port}` } })).status,
+		(await httpRequest(`http://127.0.0.1:${port}/`)).status,
+		(await httpRequest(`http://127.0.0.1:${port}/r/${"x".repeat(32)}/`)).status,
+		(await httpRequest(url)).status,
+	];
+	check("the review server refuses a wrong Host (403) and a missing or wrong token (404)", j(statuses) === j([403, 404, 404, 200]), j(statuses));
+	const page = await httpRequest(url);
+	check(
+		"the page comes with a strict CSP and its nonce",
+		/script-src 'self'; style-src 'self' 'nonce-[^']+'/.test(page.headers["content-security-policy"] ?? "") && !/unsafe/.test(page.headers["content-security-policy"]),
+		page.headers["content-security-policy"],
+	);
+
+	const data = JSON.parse((await httpRequest(`${url}review.json`)).body);
+	const byPath = Object.fromEntries(data.notes.map((n, i) => [n.path, { ...n, i }]));
+	check(
+		"the page data marks the note that changed on disk, and nothing else",
+		data.notes.length === 5 && /changed on disk/.test(byPath[`${S}/Stale.md`]?.problem ?? "") &&
+			data.notes.filter((n) => n.problem).length === 1 && byPath[`${S}/New note.md`]?.isNew === true,
+		j(data.notes.map((n) => [n.path, n.problem?.slice(0, 30) ?? null])),
+	);
+
+	// ── Confirm: what each editor would show ────────────────────────────────────
+	const finals = data.notes.map((n) => {
+		if (n.path === `${S}/Edit.md`) return n.proposed.replace("Second line, edited.", "Second line."); // one chunk rejected
+		if (n.path === `${S}/Reject.md`) return n.original; // the whole note rejected
+		return n.proposed; // Fm, New note: accepted; Stale: accepted, but it cannot be written
+	});
+	const t0 = performance.now();
+	const confirm = await httpRequest(`${url}confirm`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", Origin: `http://127.0.0.1:${port}` },
+		body: j({ loadId: data.loadId, finals }),
+	});
+	const ms = Math.round(performance.now() - t0);
+	const result = confirm.status === 200 ? JSON.parse(confirm.body) : { notes: [] };
+	const status = Object.fromEntries(result.notes.map((n) => [n.path.slice(S.length + 1), n.status]));
+	check(
+		"Confirm reports applied, modified, rejected and failed per note",
+		j(status) === j({ "Edit.md": "modified", "Fm.md": "applied", "New note.md": "applied", "Reject.md": "rejected", "Stale.md": "failed" }),
+		`${ms} ms; ${confirm.status} ${j(status)}`,
+	);
+	check(
+		"...and the disk has exactly what the editors showed, with the frontmatter comment kept",
+		(await disk(`${S}/Edit.md`)) === "# Edit\n\nFirst line, edited.\n\nSecond line.\n" &&
+			(await disk(`${S}/Fm.md`)) === "---\n# a comment\nstatus: final\n---\nbody\n" &&
+			(await disk(`${S}/New note.md`)) === "# New note\n\nStaged, then confirmed.\n" &&
+			(await disk(`${S}/Reject.md`)) === before.Reject &&
+			(await disk(`${S}/Stale.md`)) === "the user changed this\n",
+		j(await Promise.all(["Edit", "Fm", "New note", "Reject", "Stale"].map((n) => disk(`${S}/${n}.md`).catch(() => null)))),
+	);
+	r = await call("read_note", { path: `${S}/New note` });
+	check("...and Obsidian has indexed the note the review created", !r.isError && r.blocks[0] === "# New note\n\nStaged, then confirmed.\n", j(r.blocks));
+
+	const logged = (await changeLines()).slice(changesBefore);
+	check(
+		"each applied note has a change-log line with the review id, and nothing else was logged",
+		logged.length === 3 && logged.every((l) => l.reviewId === id && l.tool === "review") &&
+			j(logged.map((l) => l.path.slice(S.length + 1)).sort()) === j(["Edit.md", "Fm.md", "New note.md"]) &&
+			logged.find((l) => l.path.endsWith("New note.md"))?.beforeHash === null,
+		j(logged.map((l) => [l.path, l.reviewId])),
+	);
+
+	await waitFor("the review process to exit", async () => {
+		try { process.kill(serving.pid, 0); return false; } catch { return true; }
+	}, 10_000).catch(() => {});
+	const saved = JSON.parse(await fs.readFile(path.join(baseConfig.reviewsDir, `${id}.json`), "utf8"));
+	const servingLeft = await fs.access(path.join(baseConfig.reviewsDir, `${id}.serving.json`)).then(() => true, () => false);
+	let exited = true;
+	try { process.kill(serving.pid, 0); exited = false; } catch { /* gone */ }
+	check(
+		"the review file now says confirmed with the per-note result, and the review process has exited",
+		saved.status === "confirmed" && j(saved.result.notes) === j(result.notes) && exited && !servingLeft,
+		j({ status: saved.status, exited, servingLeft }),
+	);
+	check("a modified note's result carries the diff from proposed to final", /-Second line, edited\.\n\+Second line\./.test(result.notes.find((n) => n.status === "modified")?.diff ?? ""), "");
+
+	r = await call("submit_for_review", {});
+	check(
+		"submit_for_review with nothing staged is an explicit error",
+		r.isError && /^Nothing staged — overlays are lost when the MCP restarts; re-stage the edits\./.test(r.text),
+		r.text,
+	);
+}
 
 async function writeChecks({ call }) {
 	let r;
@@ -407,12 +615,11 @@ async function writeChecks({ call }) {
 	r = await call("read_frontmatter", { path: `${A}/Doc` });
 	check("...and Obsidian reads the new properties", j(JSON.parse(r.text)) === j({ status: "draft", reviewed: true, related: ["[[Alpha]]"] }), r.text);
 
-	// ── outside the approved folder ──────────────────────────────────────────────
+	// ── outside the approved folder (staging itself is checked in stagingChecks) ─
 	r = await call("write_note", { path: `${DIR}/Beta`, content: "x" });
-	const r2 = await call("replace_in_note", { path: `${DIR}/Beta`, changes: [{ old_text: "Beta", new_text: "B" }] });
 	check(
-		"a write outside autoApprovePaths is refused, says nothing was written and that staging is not built, and writes nothing",
-		r.isError && r2.isError && /^Nothing was written\..*staging is not built yet/.test(r.text) && /staging is not built yet/.test(r2.text) &&
+		"write_note over an unread note outside autoApprovePaths is refused, stages nothing and writes nothing",
+		r.isError && /has not been read in this session/.test(r.text) && !r.blocks.some((b) => /staged, not submitted/.test(b)) &&
 			(await disk(`${DIR}/Beta.md`)) === notes["Beta.md"],
 		r.text,
 	);
@@ -678,7 +885,7 @@ try {
 	// ── list_vault ───────────────────────────────────────────────────────────────
 	r = await call("list_vault", { path: DIR, limit: 100, sort_by: "alphabetical" });
 	const expectedList = [
-		`${DIR}/approved/`, `${DIR}/empty/`, `${DIR}/linked-open/`, `${DIR}/sub/`, `${DIR}/sub-other/`,
+		`${DIR}/approved/`, `${DIR}/empty/`, `${DIR}/linked-open/`, `${DIR}/staged/`, `${DIR}/sub/`, `${DIR}/sub-other/`,
 		`${DIR}/Alpha.md`, `${DIR}/Bad utf8.md`, `${DIR}/Beta.md`, `${DIR}/Big.md`, `${DIR}/Bom crlf.md`,
 		`${DIR}/${nfdName.normalize("NFC")}.md`, `${DIR}/Error line.md`, `${DIR}/Long.md`, `${DIR}/pic.png`,
 		`${DIR}/Real fffd.md`,
@@ -694,13 +901,13 @@ try {
 	const size = (name) => Buffer.byteLength(notes[name]);
 	check(
 		"list_vault by default lists the newest file first and folders last, with each file's date and size",
-		j(lines.slice(-7)) ===
+		j(lines.slice(-8)) ===
 			j([
 				`${DIR}/Beta.md  (2021-06-01T00:00:00Z, ${size("Beta.md")} bytes)`,
 				`${DIR}/Alpha.md  (2020-01-01T00:00:00Z, ${size("Alpha.md")} bytes)`,
-				`${DIR}/approved/`, `${DIR}/empty/`, `${DIR}/linked-open/`, `${DIR}/sub/`, `${DIR}/sub-other/`,
+				`${DIR}/approved/`, `${DIR}/empty/`, `${DIR}/linked-open/`, `${DIR}/staged/`, `${DIR}/sub/`, `${DIR}/sub-other/`,
 			]) && lines.length === expectedList.length,
-		j(lines.slice(-7)),
+		j(lines.slice(-8)),
 	);
 
 	r = await call("list_vault", { path: DIR, modified_before: "2020-12-31T00:00:00Z" });
@@ -743,7 +950,7 @@ try {
 	check("list_vault refuses an excluded folder", r.isError && r.text.includes("excludePaths"), r.text);
 
 	r = await call("list_vault", { path: DIR, limit: 3 });
-	check("list_vault caps the list and says how to continue", r.text.endsWith("(12 more not shown. Continue with offset=3.)"), j(r.text));
+	check("list_vault caps the list and says how to continue", r.text.endsWith("(13 more not shown. Continue with offset=3.)"), j(r.text));
 
 	// ── read_frontmatter, get_backlinks, get_outlinks ────────────────────────────
 	r = await call("read_frontmatter", { path: `${DIR}/Alpha` });
@@ -777,6 +984,7 @@ try {
 	);
 
 	await writeChecks(server);
+	await stagingChecks(server);
 
 	// ── Many calls in a row: the hang must be survived every time ────────────────
 	{

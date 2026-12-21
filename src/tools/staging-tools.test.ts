@@ -1,0 +1,377 @@
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { FakeVaultBackend } from "../backend/fake.js";
+import { MemoryChangeLog } from "../change-log.js";
+import { PathGate } from "../gate.js";
+import { parsePrefix } from "../paths.js";
+import { RecordingReviewLauncher } from "../review/launch.js";
+import { readReview } from "../review/store.js";
+import { newWriteState, runTool, type ToolContext, type ToolResult } from "./context.js";
+import * as readFrontmatter from "./read-frontmatter.js";
+import * as readNote from "./read-note.js";
+import * as replaceInNote from "./replace-in-note.js";
+import * as submitForReview from "./submit-for-review.js";
+import * as updateFrontmatter from "./update-frontmatter.js";
+import * as writeNote from "./write-note.js";
+
+// The write tools outside autoApprovePaths: staged against the overlay, nothing written.
+
+const FILES: Record<string, string> = {
+	"notes/Journal.md": "---\nstatus: draft\n---\n# Journal\n\nFirst line.\nSecond line.\n",
+	"notes/Plain.md": "alpha\nbeta\ngamma\n",
+	"notes/Bad.md": "a\uFFFDb\n",
+	"ai/sub/Gamma.md": "# Gamma\n",
+	"ai/Approved.md": "approved\n",
+	"shared/Hidden.md": "hidden\n",
+};
+
+const dirs: string[] = [];
+afterEach(async () => {
+	for (const dir of dirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
+});
+
+async function setup(files: Record<string, string> = FILES) {
+	const backend = new FakeVaultBackend({ files, invalidUtf8: ["notes/Bad.md"] });
+	const changeLog = new MemoryChangeLog();
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "notor-mcp-staging-test-"));
+	dirs.push(dir);
+	const reviews = new RecordingReviewLauncher(path.join(dir, "reviews"));
+	const log: string[] = [];
+	const ctx: ToolContext = {
+		backend,
+		gate: new PathGate({ autoApprovePaths: [parsePrefix("ai/")], excludePaths: [parsePrefix("shared/")] }, backend),
+		log: (m) => log.push(m),
+		writes: newWriteState(changeLog, async () => {}),
+		reviews,
+	};
+	const disk = async (p: string) => (await backend.readNote(p))?.content;
+	const call = <A>(tool: { name: string; run: (c: ToolContext, a: A) => Promise<ToolResult> }, args: A) =>
+		runTool(ctx, tool.name, () => tool.run(ctx, args));
+	return { ctx, backend, changeLog, reviews, dir, log, disk, call };
+}
+
+const text = (r: ToolResult) => r.blocks.join("\n");
+const staged = (ctx: ToolContext, p: string) => ctx.writes.staging.get(p)?.proposedContent;
+
+describe("staging a create", () => {
+	it("stages a new note outside autoApprovePaths and writes nothing", async () => {
+		const { call, ctx, backend, changeLog } = await setup();
+		const r = await call(writeNote, { path: "notes/New", content: "# New\n" });
+		expect(r).toEqual({
+			blocks: [
+				"NOT applied — call submit_for_review. Staged a new note (6 characters) for notes/New.md (a new note, 1 staged edit in all). " +
+					"Nothing was written to the vault: notes/New.md is outside the folders where writes apply at once (autoApprovePaths), so the user reviews it first. " +
+					"read_note shows the staged version.",
+			],
+		});
+		expect(await backend.readNote("notes/New.md")).toBeNull();
+		expect(backend.writes).toEqual([]);
+		expect(changeLog.entries).toEqual([]);
+		expect(ctx.writes.staging.get("notes/New.md")).toMatchObject({ baseContent: null, baseHash: null, proposedContent: "# New\n" });
+	});
+
+	it("reads the staged create back, with the warning in a block of its own before the text", async () => {
+		const { call } = await setup();
+		await call(writeNote, { path: "notes/New", content: "---\nkind: idea\n---\n# New\n" });
+		const r = await call(readNote, { path: "notes/new" });
+		expect(r.blocks).toHaveLength(3);
+		expect(r.blocks[0]).toMatch(/^\[notor-mcp\] ⚠ notes\/New\.md is a new note with 1 staged edit NOT yet applied: it does not exist on disk/);
+		expect(r.blocks[1]).toBe("# New\n");
+		expect(r.blocks[2]).toBe('[notor-mcp] "notes/new" is the note notes/New.md.');
+		const raw = await call(readNote, { path: "notes/New", raw: true });
+		expect(raw.isError).toBe(true);
+		expect(text(raw)).toMatch(/^Note not found on disk: notes\/New\.md\. It exists only as a staged new note, NOT yet applied/);
+		const fm = await call(readFrontmatter, { path: "notes/New" });
+		expect(fm.blocks[0]).toMatch(/^\[notor-mcp\] ⚠ These are the properties of the staged version of notes\/New\.md/);
+		expect(JSON.parse(fm.blocks[1] ?? "")).toEqual({ kind: "idea" });
+	});
+
+	it("chains edits on a staged create: replace and frontmatter work on it although it is not on disk", async () => {
+		const { call, ctx } = await setup();
+		await call(writeNote, { path: "notes/New", content: "# New\n\nTODO\n" });
+		const r = await call(replaceInNote, { path: "notes/New", changes: [{ old_text: "TODO", new_text: "Done." }] });
+		expect(text(r)).toMatch(/^NOT applied — call submit_for_review\. Staged 1 replacement for notes\/New\.md \(a new note, 2 staged edits in all\)/);
+		await call(updateFrontmatter, { path: "notes/New", set: { status: "new" } });
+		expect(staged(ctx, "notes/New.md")).toBe("---\nstatus: new\n---\n# New\n\nDone.\n");
+	});
+
+	it("does not let name resolution swap a staged create for an existing note of the same name", async () => {
+		const { call, ctx, disk } = await setup();
+		// "sub/Gamma" would resolve by name to ai/sub/Gamma.md if it were not staged.
+		await call(writeNote, { path: "sub/Gamma", content: "staged gamma\n" });
+		expect((await call(readNote, { path: "sub/Gamma" })).blocks[1]).toBe("staged gamma\n");
+		await call(replaceInNote, { path: "sub/Gamma", changes: [{ old_text: "staged", new_text: "edited" }] });
+		expect(staged(ctx, "sub/Gamma.md")).toBe("edited gamma\n");
+		expect(await disk("ai/sub/Gamma.md")).toBe("# Gamma\n");
+	});
+
+	it("overwrites a staged create without a read, because the session wrote it", async () => {
+		const { call, ctx } = await setup();
+		await call(writeNote, { path: "notes/New", content: "one\n" });
+		const r = await call(writeNote, { path: "notes/New", content: "two\n" });
+		expect(text(r)).toMatch(/^NOT applied — call submit_for_review\. Staged a new version \(4 characters\) for notes\/New\.md \(a new note, 2 staged edits/);
+		expect(staged(ctx, "notes/New.md")).toBe("two\n");
+	});
+});
+
+describe("staging edits to an existing note", () => {
+	it("chains replace_in_note calls on the overlay, leaving the disk alone", async () => {
+		const { call, ctx, disk, backend } = await setup();
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] });
+		const second = await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "ALPHA\nbeta", new_text: "ALPHA\nBETA" }] });
+		expect(text(second)).toMatch(/^NOT applied — call submit_for_review\. Staged 1 replacement for notes\/Plain\.md \(2 staged edits in all\)/);
+		expect(staged(ctx, "notes/Plain.md")).toBe("ALPHA\nBETA\ngamma\n");
+		expect(ctx.writes.staging.get("notes/Plain.md")?.baseContent).toBe("alpha\nbeta\ngamma\n");
+		expect(await disk("notes/Plain.md")).toBe("alpha\nbeta\ngamma\n");
+		expect(backend.writes).toEqual([]);
+	});
+
+	it("keeps every edit when several are made in parallel on one note", async () => {
+		const { call, ctx } = await setup();
+		const results = await Promise.all([
+			call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] }),
+			call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "beta", new_text: "BETA" }] }),
+			call(updateFrontmatter, { path: "notes/Plain", set: { done: true } }),
+			call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "gamma", new_text: "GAMMA" }] }),
+		]);
+		expect(results.every((r) => /^NOT applied/.test(r.blocks[0] ?? ""))).toBe(true);
+		expect(staged(ctx, "notes/Plain.md")).toBe("---\ndone: true\n---\nALPHA\nBETA\nGAMMA\n");
+		expect(ctx.writes.staging.get("notes/Plain.md")?.edits).toBe(4);
+	});
+
+	it("matches against the overlay, so text that is only on disk no longer matches", async () => {
+		const { call } = await setup();
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] });
+		const r = await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "x" }] });
+		expect(r.isError).toBe(true);
+		expect(text(r)).toMatch(/^Edit 1 did not match any text in notes\/Plain\.md\. No changes were staged\. Read the note again/);
+	});
+
+	it("applies update_frontmatter's splice to the overlay", async () => {
+		const { call, ctx } = await setup();
+		await call(replaceInNote, { path: "notes/Journal", changes: [{ old_text: "First line.", new_text: "First line, edited." }] });
+		const r = await call(updateFrontmatter, { path: "notes/Journal", set: { status: "final" }, remove: [] });
+		expect(text(r)).toMatch(/^NOT applied — call submit_for_review\. Staged a frontmatter change \(set 1 property\) for notes\/Journal\.md \(2 staged edits/);
+		expect(staged(ctx, "notes/Journal.md")).toBe("---\nstatus: final\n---\n# Journal\n\nFirst line, edited.\nSecond line.\n");
+		const fm = await call(readFrontmatter, { path: "notes/Journal" });
+		expect(JSON.parse(fm.blocks[1] ?? "")).toEqual({ status: "final" });
+	});
+
+	it("says when a staged edit changes nothing, and stages nothing", async () => {
+		const { call, ctx } = await setup();
+		const r = await call(updateFrontmatter, { path: "notes/Journal", set: { status: "draft" } });
+		expect(text(r)).toBe("No change: the frontmatter of notes/Journal.md already says that. Nothing was staged or written.");
+		const same = await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "alpha" }] });
+		expect(text(same)).toMatch(/^No change: the edits leave notes\/Plain\.md as it is\. Nothing was staged or written\. ⚠️ Edit\(s\) 1 were no-ops/);
+		expect(ctx.writes.staging.size).toBe(0);
+	});
+
+	it("drops the overlay when the staged edits come back to the note on disk", async () => {
+		const { call, ctx } = await setup();
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] });
+		const back = await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "ALPHA", new_text: "alpha" }] });
+		expect(text(back)).toMatch(/^NOT applied, and nothing is staged for notes\/Plain\.md any more/);
+		expect(ctx.writes.staging.size).toBe(0);
+	});
+
+	it("refuses to stage a note that is not valid UTF-8", async () => {
+		const { call, ctx } = await setup();
+		const r = await call(replaceInNote, { path: "notes/Bad", changes: [{ old_text: "a", new_text: "b" }] });
+		expect(r.isError).toBe(true);
+		expect(text(r)).toMatch(/^Nothing was staged\. notes\/Bad\.md holds bytes that are not valid UTF-8/);
+		expect(ctx.writes.staging.size).toBe(0);
+	});
+
+	it("still refuses an excluded path first, and a missing note", async () => {
+		const { call, ctx } = await setup();
+		const excluded = await call(writeNote, { path: "shared/Hidden", content: "x" });
+		expect(text(excluded)).toMatch(/excludePaths.*Nothing was written\.$/);
+		const missing = await call(replaceInNote, { path: "notes/Nope", changes: [{ old_text: "a", new_text: "b" }] });
+		expect(text(missing)).toBe("Note not found: notes/Nope.md");
+		expect(ctx.writes.staging.size).toBe(0);
+	});
+
+	it("never stages under autoApprovePaths: those writes apply at once", async () => {
+		const { call, ctx, disk } = await setup();
+		await call(replaceInNote, { path: "ai/Approved", changes: [{ old_text: "approved", new_text: "applied" }] });
+		expect(await disk("ai/Approved.md")).toBe("applied\n");
+		expect(ctx.writes.staging.size).toBe(0);
+	});
+});
+
+describe("write_note over a staged note", () => {
+	it("needs a read first, and compares against the overlay that read_note returned", async () => {
+		const { call, ctx } = await setup();
+		const unread = await call(writeNote, { path: "notes/Plain", content: "new\n" });
+		expect(text(unread)).toMatch(/has not been read in this session/);
+
+		await call(readNote, { path: "notes/Plain" });
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] });
+		// The session staged that edit itself, so it knows the overlay.
+		const r = await call(writeNote, { path: "notes/Plain", content: "whole new text\n" });
+		expect(text(r)).toMatch(/^NOT applied — call submit_for_review\. Staged a new version/);
+		expect(staged(ctx, "notes/Plain.md")).toBe("whole new text\n");
+	});
+
+	it("refuses after a raw read: the session has seen the disk, not the staged version", async () => {
+		const { call } = await setup();
+		await call(readNote, { path: "notes/Plain" });
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] });
+		const raw = await call(readNote, { path: "notes/Plain", raw: true });
+		expect(raw.blocks[0]).toMatch(/^\[notor-mcp\] ⚠ This is the file on disk\. notes\/Plain\.md also has staged edits NOT yet applied/);
+		expect(raw.blocks[1]).toBe("alpha\nbeta\ngamma\n");
+		const r = await call(writeNote, { path: "notes/Plain", content: "x\n" });
+		expect(text(r)).toMatch(/has changed since it was last read/);
+		// Reading the staged version again makes the overwrite possible.
+		await call(readNote, { path: "notes/Plain" });
+		expect(text(await call(writeNote, { path: "notes/Plain", content: "x\n" }))).toMatch(/^NOT applied/);
+	});
+
+	it("compares an unstaged note against the disk, and stages the overwrite with the disk as base", async () => {
+		const { call, ctx, backend } = await setup();
+		await call(readNote, { path: "notes/Plain" });
+		backend.write("notes/Plain.md", "changed by the user\n");
+		expect(text(await call(writeNote, { path: "notes/Plain", content: "x\n" }))).toMatch(/has changed since it was last read/);
+		await call(readNote, { path: "notes/Plain" });
+		await call(writeNote, { path: "notes/Plain", content: "x\n" });
+		expect(ctx.writes.staging.get("notes/Plain.md")).toMatchObject({ baseContent: "changed by the user\n", proposedContent: "x\n" });
+	});
+
+	it("keeps the staged frontmatter when the new content has none", async () => {
+		const { call, ctx } = await setup();
+		await call(updateFrontmatter, { path: "notes/Journal", set: { status: "final" } });
+		await call(readNote, { path: "notes/Journal" });
+		const r = await call(writeNote, { path: "notes/Journal", content: "# Rewritten\n" });
+		expect(r.blocks[1]).toBe("[notor-mcp] The new content had no frontmatter, so the note's existing frontmatter was kept.");
+		expect(staged(ctx, "notes/Journal.md")).toBe("---\nstatus: final\n---\n# Rewritten\n");
+	});
+});
+
+describe("read_note on a staged note", () => {
+	it("returns the overlay with the warning as its own block, and raw=true returns the disk", async () => {
+		const { call, backend } = await setup();
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "beta", new_text: "BETA" }] });
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "gamma", new_text: "GAMMA" }] });
+		const r = await call(readNote, { path: "notes/Plain" });
+		expect(r.blocks).toEqual([
+			"[notor-mcp] ⚠ This text includes 2 staged edits NOT yet applied: it is the staged version of notes/Plain.md, not the file on disk. read_note with raw=true returns the file on disk.",
+			"alpha\nBETA\nGAMMA\n",
+		]);
+		backend.write("notes/Plain.md", "changed on disk\n");
+		const after = await call(readNote, { path: "notes/Plain" });
+		expect(after.blocks[0]).toContain("The note on disk has changed since the edits were staged.");
+		expect(after.blocks[1]).toBe("alpha\nBETA\nGAMMA\n");
+		expect((await call(readNote, { path: "notes/Plain", raw: true })).blocks[1]).toBe("changed on disk\n");
+	});
+
+	it("pages the overlay the same way, with the warning on every page", async () => {
+		const { call } = await setup({ "notes/Big.md": Array.from({ length: 3000 }, (_, i) => `line ${i + 1} ${"x".repeat(20)}\n`).join("") });
+		await call(replaceInNote, { path: "notes/Big", changes: [{ old_text: "line 2999 ", new_text: "LINE 2999 " }] });
+		let offset: number | undefined;
+		let joined = "";
+		for (let pages = 0; pages < 10; pages++) {
+			const page = await call(readNote, { path: "notes/Big", ...(offset ? { offset } : {}) });
+			expect(page.blocks[0]).toMatch(/^\[notor-mcp\] ⚠ This text includes 1 staged edit NOT yet applied/);
+			joined += page.blocks[1];
+			const next = /Continue with offset=(\d+)\./.exec(page.blocks[2] ?? "");
+			if (!next) break;
+			offset = Number(next[1]);
+		}
+		expect(offset).toBeGreaterThan(1);
+		expect(joined).toContain("LINE 2999 ");
+		expect(joined.split("\n")).toHaveLength(3001);
+	});
+
+	it("leaves the frontmatter out of the overlay unless asked, as for the disk", async () => {
+		const { call } = await setup();
+		await call(replaceInNote, { path: "notes/Journal", changes: [{ old_text: "Second line.", new_text: "Second." }] });
+		expect((await call(readNote, { path: "notes/Journal" })).blocks[1]).toBe("# Journal\n\nFirst line.\nSecond.\n");
+		expect((await call(readNote, { path: "notes/Journal", include_frontmatter: true })).blocks[1]).toBe(
+			"---\nstatus: draft\n---\n# Journal\n\nFirst line.\nSecond.\n",
+		);
+	});
+
+	it("reports frontmatter in a staged version that is not valid YAML", async () => {
+		const { call } = await setup();
+		await call(writeNote, { path: "notes/Broken", content: "---\nkey: [unclosed\n---\nbody\n" });
+		const r = await call(readFrontmatter, { path: "notes/Broken" });
+		expect(r.isError).toBe(true);
+		expect(text(r)).toMatch(/^The staged version of notes\/Broken\.md has frontmatter that is not valid YAML/);
+	});
+});
+
+describe("submit_for_review", () => {
+	it("with nothing staged, says so explicitly and is an error", async () => {
+		const { call, reviews } = await setup();
+		const r = await call(submitForReview, {});
+		expect(r.isError).toBe(true);
+		expect(text(r)).toMatch(/^Nothing staged — overlays are lost when the MCP restarts; re-stage the edits\./);
+		expect(reviews.launched).toEqual([]);
+	});
+
+	it("saves the batch, empties staging, starts the review process and returns the id", async () => {
+		const { call, ctx, reviews } = await setup();
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] });
+		await call(writeNote, { path: "notes/New", content: "new\n" });
+		const r = await call(submitForReview, {});
+		const id = /^Submitted for review as (r-[0-9a-z]{4}): 2 notes\. NOT applied yet/.exec(r.blocks[0] ?? "")?.[1];
+		expect(id).toBeDefined();
+		expect(r.blocks[0]).toContain("\n- notes/Plain.md\n- notes/New.md (new note)");
+		expect(r.blocks[1]).toMatch(/The review page is open in the user's browser\..*do not try to open or confirm it yourself/);
+		expect(r.blocks.join("")).not.toMatch(/http:/);
+		expect(reviews.launched).toEqual([id]);
+		expect(ctx.writes.staging.size).toBe(0);
+
+		const review = await readReview(reviews.dir, id as string);
+		expect(review).toMatchObject({
+			version: 1,
+			id,
+			status: "pending",
+			session: "s-test",
+			vault: "test-vault",
+			result: null,
+			notes: [
+				{ path: "notes/Plain.md", baseContent: "alpha\nbeta\ngamma\n", proposedContent: "ALPHA\nbeta\ngamma\n" },
+				{ path: "notes/New.md", baseContent: null, baseHash: null, proposedContent: "new\n" },
+			],
+		});
+
+		// After submit, read_note shows the disk again, and a new edit starts a new batch.
+		expect((await call(readNote, { path: "notes/Plain" })).blocks).toEqual(["alpha\nbeta\ngamma\n"]);
+		expect(text(await call(submitForReview, {}))).toMatch(/^Nothing staged/);
+	});
+
+	it("tells Claude how the user can open the review when its page did not start", async () => {
+		const { call, reviews, ctx } = await setup();
+		reviews.outcome = { status: "failed", error: "the review process ended (exit code 1) without serving the page" };
+		await call(writeNote, { path: "notes/New", content: "x" });
+		const r = await call(submitForReview, {});
+		expect(r.isError).toBeUndefined();
+		expect(r.blocks[1]).toMatch(/The review is saved, but its page did not start: the review process ended \(exit code 1\)/);
+		expect(r.blocks[1]).toMatch(/Ask the user to open it by running: notor-mcp review r-[0-9a-z]{4}/);
+		expect(ctx.writes.staging.size).toBe(0);
+	});
+
+	it("keeps everything staged when the review cannot be saved", async () => {
+		const { call, ctx, dir } = await setup();
+		// A file where the reviews folder should be.
+		const blocked = path.join(dir, "blocked");
+		await fs.writeFile(blocked, "");
+		ctx.reviews = new RecordingReviewLauncher(path.join(blocked, "reviews"));
+		await call(writeNote, { path: "notes/New", content: "x" });
+		const r = await call(submitForReview, {});
+		expect(r.isError).toBe(true);
+		expect(text(r)).toMatch(/^Nothing was submitted: the review could not be saved .* The edits are still staged, NOT applied\./);
+		expect(staged(ctx, "notes/New.md")).toBe("x");
+	});
+
+	it("says where the page is when no browser is opened", async () => {
+		const { call, reviews } = await setup();
+		reviews.opensBrowser = false;
+		await call(writeNote, { path: "notes/New", content: "x" });
+		const r = await call(submitForReview, {});
+		expect(r.blocks[1]).toMatch(/no browser was opened \(review\.openBrowser is false in the config\): its address is in .*\/reviews\/r-[0-9a-z]{4}\.serving\.json/);
+	});
+});

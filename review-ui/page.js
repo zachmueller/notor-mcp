@@ -1,0 +1,124 @@
+// The review page. Plain script, no build step: everything CodeMirror comes from the
+// `NotorReview` global in the vendored bundle. Ported from
+// spikes/06-codemirror-merge/page.js.
+//
+// It loads the notes from `review.json`, shows one merge view per note, and at Confirm
+// posts each editor's text. Text from the vault only ever goes into the editors and
+// into `textContent`, never into HTML.
+
+/* global NotorReview */
+
+const nonce = document.body.dataset.nonce;
+const container = document.getElementById("notes");
+const confirmBtn = document.getElementById("confirm");
+const statusEl = document.getElementById("status");
+const resultEl = document.getElementById("result");
+
+const el = (tag, props = {}, ...children) => {
+	const node = document.createElement(tag);
+	Object.assign(node, props);
+	node.append(...children);
+	return node;
+};
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+let reviews = [];
+let loadId = null;
+let done = false;
+
+function refresh() {
+	if (done) return;
+	let undecided = 0;
+	for (const r of reviews) {
+		if (r.note.problem) continue;
+		const pending = r.api.pendingChunks();
+		undecided += pending;
+		const doc = r.api.getDoc();
+		const rejected = doc === r.note.original;
+		r.badge.textContent = rejected ? (r.note.isNew ? "rejected: will not be created" : "rejected: no change") : `${plural(pending, "chunk", "chunks")} undecided`;
+		r.badge.classList.toggle("rejected", rejected);
+	}
+	confirmBtn.textContent = undecided > 0 ? `Confirm (${plural(undecided, "chunk", "chunks")} undecided, kept as proposed)` : "Confirm";
+}
+
+function render(data) {
+	document.getElementById("title").textContent = `notor-mcp review ${data.id}`;
+	document.title = `Review ${data.id}`;
+	statusEl.textContent = `${plural(data.notes.length, "note", "notes")}, submitted ${new Date(data.createdAt).toLocaleString()}`;
+	loadId = data.loadId;
+	reviews = data.notes.map((note) => {
+		const badge = el("span", { className: "badge" });
+		const rejectBtn = el("button", { textContent: "Reject note", disabled: !!note.problem });
+		const bar = el("div", { className: "bar" }, el("span", { className: "path", textContent: note.path }));
+		if (note.isNew) bar.append(el("span", { className: "badge new", textContent: "new note" }));
+		bar.append(badge, rejectBtn);
+		const section = el("section", { className: "note" }, bar);
+		if (note.problem) {
+			section.append(el("div", { className: "problem", textContent: note.problem }));
+			badge.textContent = "will not be written";
+		}
+		const host = el("div");
+		section.append(host);
+		container.append(section);
+		const api = NotorReview.createNoteReview(host, {
+			original: note.original,
+			proposed: note.proposed,
+			nonce,
+			readOnly: !!note.problem,
+			onChange: refresh,
+		});
+		rejectBtn.addEventListener("click", () => { api.rejectAll(); refresh(); });
+		return { note, api, badge, rejectBtn };
+	});
+	confirmBtn.disabled = false;
+	refresh();
+}
+
+function showResult(body) {
+	resultEl.hidden = false;
+	resultEl.replaceChildren(el("h2", { textContent: "Confirmed. You can close this tab." }));
+	const list = el("ul");
+	for (const n of body.notes) {
+		const line = el("li", {}, el("span", { className: `s-${n.status}`, textContent: n.status }), ` ${n.path}`);
+		if (n.reason) line.append(el("div", { textContent: n.reason }));
+		if (n.warning) line.append(el("div", { textContent: n.warning }));
+		list.append(line);
+	}
+	resultEl.append(list);
+	if (body.saveError) resultEl.append(el("p", { className: "error", textContent: body.saveError }));
+	resultEl.scrollIntoView();
+}
+
+confirmBtn.addEventListener("click", async () => {
+	confirmBtn.disabled = true;
+	statusEl.textContent = "Writing…";
+	try {
+		const res = await fetch("confirm", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ loadId, finals: reviews.map((r) => r.api.getDoc()) }),
+		});
+		if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+		const body = await res.json();
+		done = true;
+		for (const r of reviews) { r.api.freeze(); r.rejectBtn.disabled = true; }
+		confirmBtn.textContent = "Confirmed";
+		statusEl.textContent = "";
+		showResult(body);
+	} catch (e) {
+		statusEl.textContent = "";
+		statusEl.append(el("span", { className: "error", textContent: `Confirm failed: ${e.message}` }));
+		confirmBtn.disabled = false;
+	}
+});
+
+fetch("review.json")
+	.then((res) => {
+		if (!res.ok) throw new Error(`${res.status}`);
+		return res.json();
+	})
+	.then(render)
+	.catch((e) => {
+		statusEl.textContent = "";
+		statusEl.append(el("span", { className: "error", textContent: `Could not load the review: ${e.message}` }));
+	});

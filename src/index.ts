@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // notor-mcp entry point.
 //   notor-mcp [--config <path>]   -> stdio MCP server (what Claude Code launches)
-//   notor-mcp review [id]         -> serve a pending review in the browser (not built yet)
+//   notor-mcp review <id> [--config <path>]
+//                                 -> serve a pending review in the browser, apply what the
+//                                    user confirms, and exit (what submit_for_review starts)
 //
 // stdout belongs to the MCP protocol. Everything else goes to stderr.
 
@@ -12,15 +14,19 @@ import { FileChangeLog } from "./change-log.js";
 import { ConfigError, loadConfig, resolveConfigPath } from "./config.js";
 import { PathGate } from "./gate.js";
 import { stderrLog as log } from "./log.js";
-import { createServer } from "./server.js";
+import { ProcessReviewLauncher } from "./review/launch.js";
+import { runReviewCommand } from "./review/command.js";
+import { createServer, serverInstructions } from "./server.js";
 import { checkStartup } from "./startup.js";
 import { newWriteState } from "./tools/context.js";
 
 async function main(): Promise<void> {
 	const argv = process.argv.slice(2);
 	if (argv[0] === "review") {
-		log("the review command is not implemented yet");
-		process.exitCode = 1;
+		// Exit explicitly: nothing the review process started may keep it alive (design
+		// note: "Nothing is left running in the background").
+		const code = await runReviewCommand(argv, process.env, log);
+		process.stderr.write("", () => process.exit(code));
 		return;
 	}
 
@@ -33,7 +39,17 @@ async function main(): Promise<void> {
 	// the change log.
 	const session = `s-${randomBytes(4).toString("hex")}`;
 	const writes = newWriteState(new FileChangeLog(config.changeLog, session));
-	const server = createServer({ backend, gate, log, writes });
+	const reviews = new ProcessReviewLauncher({
+		dir: config.reviewsDir,
+		session,
+		vault: config.vault,
+		configPath,
+		opensBrowser: config.review.openBrowser,
+	});
+	const server = createServer(
+		{ backend, gate, log, writes, reviews },
+		{ instructions: serverInstructions(config.autoApprovePaths.map((p) => p.display)) },
+	);
 
 	// Connect first: the handshake must not wait for Obsidian. The check only reports.
 	// Each tool call finds out for itself whether Obsidian can be reached.

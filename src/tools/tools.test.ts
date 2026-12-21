@@ -1,3 +1,4 @@
+import { RecordingReviewLauncher } from "../review/launch.js";
 import { describe, expect, it } from "vitest";
 import { FakeVaultBackend } from "../backend/fake.js";
 import { BackendError } from "../backend/types.js";
@@ -45,6 +46,7 @@ function setup(files: Record<string, string> = FILES, exclude: string[] = ["shar
 		gate: new PathGate({ autoApprovePaths: [parsePrefix("ai/")], excludePaths: exclude.map(parsePrefix) }, backend),
 		log: (m) => log.push(m),
 		writes: newWriteState(new MemoryChangeLog()),
+		reviews: new RecordingReviewLauncher(),
 	};
 	return { ctx, backend, log };
 }
@@ -171,7 +173,7 @@ describe("read_note", () => {
 
 	it("warns about a note that is not valid UTF-8", async () => {
 		const backend = new FakeVaultBackend({ files: { "ai/Bad.md": "a\uFFFDb\n" }, invalidUtf8: ["ai/Bad.md"] });
-		const ctx: ToolContext = { backend, gate: new PathGate({ autoApprovePaths: [], excludePaths: [] }, backend), log: () => {}, writes: newWriteState(new MemoryChangeLog()) };
+		const ctx: ToolContext = { backend, gate: new PathGate({ autoApprovePaths: [], excludePaths: [] }, backend), log: () => {}, writes: newWriteState(new MemoryChangeLog()), reviews: new RecordingReviewLauncher() };
 		const result = await readNote.run(ctx, { path: "ai/Bad.md" });
 		expect(result.blocks[0]).toBe("a\uFFFDb\n");
 		expect(result.blocks[1]).toContain("not valid UTF-8");

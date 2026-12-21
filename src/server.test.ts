@@ -1,3 +1,6 @@
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
@@ -6,10 +9,11 @@ import { BackendError } from "./backend/types.js";
 import { PathGate } from "./gate.js";
 import { parsePrefix } from "./paths.js";
 import { MemoryChangeLog } from "./change-log.js";
-import { createServer } from "./server.js";
+import { RecordingReviewLauncher } from "./review/launch.js";
+import { createServer, serverInstructions } from "./server.js";
 import { newWriteState } from "./tools/context.js";
 
-// The six tools as an MCP client sees them, over an in-memory transport.
+// The tools as an MCP client sees them, over an in-memory transport.
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -25,7 +29,13 @@ async function connect() {
 		},
 	});
 	const gate = new PathGate({ autoApprovePaths: [parsePrefix("ai/")], excludePaths: [parsePrefix("shared/")] }, backend);
-	const server = createServer({ backend, gate, log: () => {}, writes: newWriteState(new MemoryChangeLog()) });
+	const reviewsDir = await fs.mkdtemp(path.join(os.tmpdir(), "notor-mcp-server-test-"));
+	closers.push(() => fs.rm(reviewsDir, { recursive: true, force: true }));
+	const reviews = new RecordingReviewLauncher(reviewsDir);
+	const server = createServer(
+		{ backend, gate, log: () => {}, writes: newWriteState(new MemoryChangeLog()), reviews },
+		{ instructions: serverInstructions(["ai/"]) },
+	);
 	const client = new Client({ name: "test", version: "0.0.0" });
 	const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
 	await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
@@ -36,11 +46,11 @@ async function connect() {
 		const content = result.content as Array<{ type: string; text: string }>;
 		return { blocks: content.map((c) => c.text), isError: result.isError === true };
 	};
-	return { client, backend, call };
+	return { client, backend, call, reviews };
 }
 
 describe("the MCP server", () => {
-	it("offers exactly the six read tools and the three write tools, with Notor's names and descriptions", async () => {
+	it("offers the six read tools, the three write tools and submit_for_review, with Notor's names and descriptions", async () => {
 		const { client } = await connect();
 		const { tools } = await client.listTools();
 		expect(Object.fromEntries(tools.map((t) => [t.name, t.description]))).toEqual({
@@ -55,6 +65,8 @@ describe("the MCP server", () => {
 			replace_in_note:
 				"Make targeted find/replace edits within a note. Ideal for filling in a skeleton section by section: target one placeholder marker per edit.",
 			update_frontmatter: "Add, modify, or remove specific frontmatter properties.",
+			submit_for_review:
+				"Submit every note with staged edits (NOT yet applied) to the user as one batch for review in the browser. Returns a review id at once; nothing is written until the user confirms.",
 		});
 	});
 
@@ -65,7 +77,7 @@ describe("the MCP server", () => {
 			tools.map((t) => [t.name, { all: Object.keys(t.inputSchema.properties ?? {}).sort(), required: t.inputSchema.required ?? [] }]),
 		);
 		expect(params).toEqual({
-			read_note: { all: ["include_frontmatter", "limit", "offset", "path"], required: ["path"] },
+			read_note: { all: ["include_frontmatter", "limit", "offset", "path", "raw"], required: ["path"] },
 			search_vault: {
 				all: ["limit", "modified_after", "modified_before", "offset", "path", "query", "sort_by"],
 				required: ["query"],
@@ -80,6 +92,7 @@ describe("the MCP server", () => {
 			write_note: { all: ["content", "path"], required: ["path", "content"] },
 			replace_in_note: { all: ["changes", "path"], required: ["path", "changes"] },
 			update_frontmatter: { all: ["path", "remove", "set"], required: ["path"] },
+			submit_for_review: { all: [], required: [] },
 		});
 	});
 
@@ -93,7 +106,16 @@ describe("the MCP server", () => {
 		expect(changes.items.required).toEqual(["old_text", "new_text"]);
 	});
 
-	it("applies a write over the protocol, and refuses one outside autoApprovePaths", async () => {
+	it("sends the staging contract as its instructions", async () => {
+		const { client } = await connect();
+		const instructions = client.getInstructions() ?? "";
+		expect(instructions).toContain('under "ai/" apply at once');
+		expect(instructions).toMatch(/STAGED: they are NOT applied/);
+		expect(instructions).toContain("call submit_for_review");
+		expect(instructions).toMatch(/Never write to the vault with Bash/);
+	});
+
+	it("applies a write over the protocol, and stages one outside autoApprovePaths", async () => {
 		const { call, backend } = await connect();
 		expect(await call("replace_in_note", { path: "ai/Beta", changes: [{ old_text: "needle", new_text: "pin" }] })).toEqual({
 			blocks: ["Applied 1 replacement to ai/Beta.md"], isError: false,
@@ -103,8 +125,30 @@ describe("the MCP server", () => {
 			"Updated frontmatter on ai/Alpha.md: set 1 property",
 		);
 		const outside = await call("write_note", { path: "notes/New", content: "x" });
-		expect(outside.isError).toBe(true);
-		expect(outside.blocks[0]).toMatch(/^Nothing was written\..*staging is not built yet/);
+		expect(outside.isError).toBe(false);
+		expect(outside.blocks[0]).toMatch(/^NOT applied — call submit_for_review\. Staged a new note/);
+		expect(await backend.readNote("notes/New.md")).toBeNull();
+		expect(outside.blocks.at(-1)).toBe(
+			"[notor-mcp] 1 note staged, not submitted: NOT applied until the user confirms them. Call submit_for_review when the batch is ready.",
+		);
+	});
+
+	it("ends every response with the staged reminder while anything is staged, errors too, and not after submit", async () => {
+		const { call, reviews } = await connect();
+		const reminder = /^\[notor-mcp\] (\d+) notes? staged, not submitted/;
+		expect((await call("list_vault", {})).blocks.some((b) => reminder.test(b))).toBe(false);
+		await call("write_note", { path: "notes/One", content: "1" });
+		await call("write_note", { path: "notes/Two", content: "2" });
+		const read = await call("read_note", { path: "ai/Alpha" });
+		expect(read.blocks.at(-1)).toMatch(/^\[notor-mcp\] 2 notes staged, not submitted/);
+		const error = await call("read_note", { path: "ai/Nope" });
+		expect(error.isError).toBe(true);
+		expect(error.blocks.at(-1)).toMatch(reminder);
+		const submitted = await call("submit_for_review", {});
+		expect(submitted.blocks[0]).toMatch(/^Submitted for review as r-[0-9a-z]{4}: 2 notes\./);
+		expect(submitted.blocks.some((b) => reminder.test(b))).toBe(false);
+		expect(reviews.launched).toHaveLength(1);
+		expect((await call("list_vault", {})).blocks.some((b) => reminder.test(b))).toBe(false);
 	});
 
 	it("answers each tool", async () => {

@@ -8,6 +8,7 @@ import { newWriteState, runTool, type ToolContext, type ToolResult } from "./con
 import * as readNote from "./read-note.js";
 import * as replaceInNote from "./replace-in-note.js";
 import * as updateFrontmatter from "./update-frontmatter.js";
+import { RecordingReviewLauncher } from "../review/launch.js";
 import { WRITE_ATTEMPTS } from "./write.js";
 import * as writeNote from "./write-note.js";
 
@@ -33,6 +34,7 @@ function setup(files: Record<string, string> = FILES) {
 			waits++;
 			onWait();
 		}),
+		reviews: new RecordingReviewLauncher(),
 	};
 	let onWait = () => backend.autosave();
 	const content = async (p: string) => (await backend.readNote(p))?.content;
@@ -202,13 +204,16 @@ describe("the gate for writes", () => {
 		[writeNote, { path: "notes/New", content: "x" }],
 		[replaceInNote, { path: "notes/Journal", changes: [{ old_text: "journal", new_text: "j" }] }],
 		[updateFrontmatter, { path: "notes/Journal", set: { a: 1 } }],
-	] as const)("refuses a write outside autoApprovePaths and says staging is not built (%#)", async (tool, args) => {
-		const { call, backend, content } = setup();
+	] as const)("stages a write outside autoApprovePaths instead of writing it (%#)", async (tool, args) => {
+		const { call, backend, content, changeLog, ctx } = setup();
+		if (tool === writeNote && args.path === "notes/Journal") await call(readNote, { path: "notes/Journal" });
 		const r = await call(tool as never, args as never);
-		expect(r.isError).toBe(true);
-		expect(text(r)).toMatch(/^Nothing was written\. "notes\/(Journal|New)\.md" is outside the folders where notor-mcp applies writes at once \(autoApprovePaths\)\..*staging is not built yet/);
+		expect(r.isError).toBeUndefined();
+		expect(text(r)).toMatch(/^NOT applied — call submit_for_review\. Staged .* for notes\/(Journal|New)\.md .*Nothing was written to the vault/);
 		expect(await content("notes/Journal.md")).toBe("journal\n");
 		expect(backend.writes).toEqual([]);
+		expect(changeLog.entries).toEqual([]);
+		expect(ctx.writes.staging.size).toBe(1);
 	});
 
 	it("refuses an excluded note and a dot-segment path, saying nothing was written", async () => {

@@ -1,0 +1,243 @@
+// The review page's HTTP server, run by the review process (`notor-mcp review <id>`).
+//
+// Shaped like the loopback server of spike 06 (design note, "Review server exposure"):
+// - bound to 127.0.0.1 only, on a random port
+// - a per-process token as the first path segment (`/r/<token>/…`), so the page's
+//   relative URLs carry it and one check covers every route; anything else is 404
+// - the `Host` header must be exactly `127.0.0.1:<port>` (DNS rebinding); 403 otherwise
+// - a strict Content-Security-Policy with no `unsafe-inline`. CodeMirror's styles get a
+//   per-response nonce, passed to the page in `data-nonce`
+// - `Referrer-Policy: no-referrer`, `nosniff`, `no-store`
+// - the one POST (Confirm) must be JSON and, when the browser sends an `Origin`, come
+//   from the page's own origin
+//
+// Routes, all under the token:
+//   GET  ""                the page
+//   GET  page.js, page.css, review-bundle.js
+//   GET  review.json       the notes, read from disk now, with a `loadId`
+//   POST confirm           {loadId, finals: string[]}: write, save the result, finish
+
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { promises as fs } from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { BackendError } from "../backend/types.js";
+import { confirmNotes, loadNotes, originalOf, type ConfirmDeps, type LoadedNote } from "./confirm.js";
+import { saveReview, type NoteResult, type Review } from "./store.js";
+
+export const REVIEW_HOST = "127.0.0.1";
+
+/** The page's files. Two folders up from this module, in `src/` and in `dist/` alike. */
+export const DEFAULT_ASSETS_DIR = fileURLToPath(new URL("../../review-ui/", import.meta.url));
+
+/** Largest Confirm body. A batch of a few large notes is a few MB at most. */
+export const MAX_CONFIRM_BYTES = 32 * 1024 * 1024;
+
+const ASSETS: Record<string, { file: string; type: string }> = {
+	"": { file: "page.html", type: "text/html; charset=utf-8" },
+	"page.js": { file: "page.js", type: "text/javascript; charset=utf-8" },
+	"page.css": { file: "page.css", type: "text/css; charset=utf-8" },
+	"review-bundle.js": { file: "review-bundle.js", type: "text/javascript; charset=utf-8" },
+};
+
+export interface ReviewServerOptions {
+	review: Review;
+	reviewsDir: string;
+	deps: ConfirmDeps;
+	assetsDir?: string;
+	/** For tests. A fresh random token otherwise. */
+	token?: string;
+	maxConfirmBytes?: number;
+}
+
+export interface RunningReview {
+	/** The page's URL, with the token. */
+	url: string;
+	port: number;
+	/** Resolves with the confirmed review, after the response to Confirm has been sent. */
+	done: Promise<Review>;
+	close(): Promise<void>;
+}
+
+class HttpError extends Error {
+	constructor(readonly status: number, message: string) {
+		super(message);
+	}
+}
+
+const securityHeaders = (nonce: string | null) => ({
+	"Cache-Control": "no-store",
+	"X-Content-Type-Options": "nosniff",
+	"Referrer-Policy": "no-referrer",
+	"Content-Security-Policy":
+		`default-src 'none'; script-src 'self'; style-src 'self'${nonce ? ` 'nonce-${nonce}'` : ""}; ` +
+		"connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+});
+
+/** The page's view of the notes. */
+export interface PageNote {
+	path: string;
+	/** What the editor compares against: the note's base, or "" for a new note. */
+	original: string;
+	proposed: string;
+	isNew: boolean;
+	/** Why Confirm will not write this note, or null. */
+	problem: string | null;
+}
+
+export async function startReviewServer(options: ReviewServerOptions): Promise<RunningReview> {
+	const { reviewsDir, deps } = options;
+	const assetsDir = options.assetsDir ?? DEFAULT_ASSETS_DIR;
+	const token = options.token ?? randomBytes(24).toString("base64url");
+	const maxBody = options.maxConfirmBytes ?? MAX_CONFIRM_BYTES;
+	let review = options.review;
+	if (review.status !== "pending") throw new Error(`Review ${review.id} is ${review.status}, not pending.`);
+
+	// Read the page's files now, so a broken install fails before the page is offered.
+	const assets = new Map<string, Buffer>();
+	for (const [name, { file }] of Object.entries(ASSETS)) assets.set(name, await fs.readFile(path.join(assetsDir, file)));
+
+	const loads = new Map<string, LoadedNote[]>();
+	let confirming = false;
+	let finish: (r: Review) => void = () => {};
+	const done = new Promise<Review>((resolve) => { finish = resolve; });
+
+	const server = http.createServer((req, res) => {
+		handle(req, res).catch((e: unknown) => {
+			// A backend error says in words what is wrong (Obsidian not running, …).
+			const known = e instanceof HttpError ? e : e instanceof BackendError ? new HttpError(503, e.message) : null;
+			if (!known) deps.log(`review ${review.id}: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+			if (!res.headersSent) {
+				res.writeHead(known?.status ?? 500, { "Content-Type": "text/plain; charset=utf-8", ...securityHeaders(null) });
+				res.end(known?.message ?? "Internal error. Details are in the review process's log.");
+			} else {
+				res.end();
+			}
+		});
+	});
+
+	const origin = () => `http://${REVIEW_HOST}:${(server.address() as { port: number }).port}`;
+
+	async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+		if (req.headers.host !== origin().slice("http://".length)) throw new HttpError(403, "Forbidden");
+		const url = new URL(req.url ?? "/", origin());
+		const segments = url.pathname.split("/");
+		const given = segments[2] ?? "";
+		const tokenOk =
+			segments[1] === "r" && given.length === token.length && timingSafeEqual(Buffer.from(given), Buffer.from(token));
+		if (!tokenOk) throw new HttpError(404, "Not found");
+		if (segments.length === 3) {
+			// `/r/<token>` without the slash: the page's relative URLs need it.
+			res.writeHead(308, { Location: `/r/${token}/`, ...securityHeaders(null) });
+			res.end();
+			return;
+		}
+		const name = segments.slice(3).join("/");
+
+		if (name === "confirm") {
+			if (req.method !== "POST") throw new HttpError(405, "Use POST");
+			await confirm(req, res);
+			return;
+		}
+		if (req.method !== "GET") throw new HttpError(405, "Use GET");
+		if (name === "review.json") {
+			await sendJson(res, 200, await pageData());
+			return;
+		}
+		const asset = ASSETS[name];
+		const body = assets.get(name);
+		if (!asset || !body) throw new HttpError(404, "Not found");
+		const nonce = name === "" ? randomBytes(16).toString("base64") : null;
+		const out = nonce ? Buffer.from(body.toString("utf8").replaceAll("__NONCE__", nonce)) : body;
+		res.writeHead(200, { "Content-Type": asset.type, ...securityHeaders(nonce) });
+		res.end(out);
+	}
+
+	async function pageData() {
+		const loaded = await loadNotes(deps.backend, review);
+		const loadId = randomBytes(8).toString("hex");
+		loads.set(loadId, loaded);
+		const notes: PageNote[] = loaded.map(({ note, problem }) => ({
+			path: note.path,
+			original: originalOf(note),
+			proposed: note.proposedContent,
+			isNew: note.baseContent === null,
+			problem,
+		}));
+		return { id: review.id, createdAt: review.createdAt, loadId, notes };
+	}
+
+	async function confirm(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+		if (!/^application\/json\b/.test(req.headers["content-type"] ?? "")) throw new HttpError(415, "Send JSON");
+		if (req.headers.origin !== undefined && req.headers.origin !== origin()) throw new HttpError(403, "Forbidden");
+		const body = await readBody(req, maxBody);
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(body);
+		} catch {
+			throw new HttpError(400, "Not valid JSON");
+		}
+		const { loadId, finals } = (parsed ?? {}) as { loadId?: unknown; finals?: unknown };
+		const loaded = typeof loadId === "string" ? loads.get(loadId) : undefined;
+		if (!loaded) throw new HttpError(409, "This page is out of date. Reload it.");
+		if (!Array.isArray(finals) || finals.length !== loaded.length || !finals.every((f) => typeof f === "string")) {
+			throw new HttpError(400, `Expected "finals": one string per note (${loaded.length}).`);
+		}
+		if (review.status === "confirmed") throw new HttpError(409, "This review is confirmed already.");
+		if (confirming) throw new HttpError(409, "Confirm is already running.");
+		confirming = true;
+
+		let results: NoteResult[];
+		try {
+			results = await confirmNotes(deps, review, loaded, finals as string[]);
+		} catch (e) {
+			// Nothing after the failing note was tried. Let the reviewer try again.
+			confirming = false;
+			throw e;
+		}
+		const confirmed: Review = { ...review, status: "confirmed", result: { confirmedAt: new Date().toISOString(), notes: results } };
+		let saveError: string | null = null;
+		try {
+			await saveReview(reviewsDir, confirmed);
+		} catch (e) {
+			saveError = `The notes were handled as shown, but the result could not be saved to the review file: ${(e as Error).message}`;
+			deps.log(`review ${review.id}: ${saveError}`);
+		}
+		review = confirmed;
+		await sendJson(res, 200, { notes: results, saveError });
+		finish(confirmed);
+	}
+
+	async function sendJson(res: http.ServerResponse, status: number, value: unknown): Promise<void> {
+		res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...securityHeaders(null) });
+		await new Promise<void>((resolve) => res.end(JSON.stringify(value), () => resolve()));
+	}
+
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(0, REVIEW_HOST, () => resolve());
+	});
+	const port = (server.address() as { port: number }).port;
+	return {
+		url: `${origin()}/r/${token}/`,
+		port,
+		done,
+		close: () =>
+			new Promise<void>((resolve) => {
+				server.close(() => resolve());
+				server.closeAllConnections();
+			}),
+	};
+}
+
+async function readBody(req: http.IncomingMessage, max: number): Promise<string> {
+	const chunks: Buffer[] = [];
+	let size = 0;
+	for await (const chunk of req) {
+		size += (chunk as Buffer).length;
+		if (size > max) throw new HttpError(413, "Too large");
+		chunks.push(chunk as Buffer);
+	}
+	return Buffer.concat(chunks).toString("utf8");
+}

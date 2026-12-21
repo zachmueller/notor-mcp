@@ -17,7 +17,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run --passWithNoTests",
     "test:watch": "vitest",
-    "smoke": "node scripts/smoke-test.mjs"
+    "smoke": "node scripts/smoke-test.mjs",
+    "build:review-bundle": "node review-ui/build.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

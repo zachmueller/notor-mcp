@@ -1,13 +1,16 @@
 // What the three write tools share: the gate for a write, the guarded apply with its
-// bounded retry, and what happens after every applied write (change log, read record).
+// bounded retry, what happens after every applied write (change log, read record), and
+// staging.
 //
-// Step 4 applies writes under `autoApprovePaths` only. A write anywhere else is refused
-// and nothing is written: staging it for review is step 5.
+// A write under `autoApprovePaths` applies at once. Anywhere else (Option A in the
+// design note) the same tool stages it: the edit runs against the note's overlay, the
+// vault is not touched, and the result says plainly that nothing was applied.
 
 import type { ApplyResult } from "../backend/types.js";
 import type { CheckOptions, GateDecision } from "../gate.js";
 import { canonicalise } from "../paths.js";
-import { fail, notice, type ToolContext, type ToolResult } from "./context.js";
+import type { Overlay } from "../staging.js";
+import { fail, gateOptionsFor, notice, type ToolContext, type ToolResult } from "./context.js";
 
 /**
  * How many times `replace_in_note` and `update_frontmatter` read the note, compute the
@@ -17,26 +20,76 @@ import { fail, notice, type ToolContext, type ToolResult } from "./context.js";
  */
 export const WRITE_ATTEMPTS = 3;
 
-type Approved = Extract<GateDecision, { decision: "approved" | "gated" }> & { decision: "approved" };
+/** Where a write goes: applied at once, or staged against the note's overlay. */
+export type WriteTarget =
+	| { decision: "approved"; path: string; exists: boolean }
+	| { decision: "gated"; path: string; exists: boolean; overlay: Overlay | undefined };
 
-/** Gate a note for writing. Only `approved` passes. */
-export async function approvedNote(
+/** Gate a note for writing. Excluded and refused paths stop here. */
+export async function writableNote(
 	ctx: ToolContext,
 	input: string,
 	options: CheckOptions = {},
-): Promise<Approved | ToolResult> {
-	const decision = await ctx.gate.checkNote(input, options);
+): Promise<WriteTarget | ToolResult> {
+	const decision: GateDecision = await ctx.gate.checkNote(input, gateOptionsFor(ctx, input, options));
 	if (decision.decision === "excluded" || decision.decision === "refused") {
 		return fail(`${decision.message} Nothing was written.`);
 	}
-	if (decision.decision === "gated") {
-		return fail(
-			`Nothing was written. "${decision.path}" is outside the folders where notor-mcp applies writes at once ` +
-				`(autoApprovePaths). Writes anywhere else are to be staged for the user's review, and staging is not built yet, ` +
-				`so notor-mcp cannot change this note.`,
+	if (decision.decision === "approved") return { decision: "approved", path: decision.path, exists: decision.exists };
+	const overlay = ctx.writes.staging.get(decision.path);
+	return { decision: "gated", path: overlay?.path ?? decision.path, exists: decision.exists, overlay };
+}
+
+/**
+ * The text a staged edit applies to: the overlay, or else the note on disk. Call it
+ * inside `staging.exclusive`, which is why it looks the overlay up again.
+ */
+export async function stagedCurrent(
+	ctx: ToolContext,
+	target: Extract<WriteTarget, { decision: "gated" }>,
+): Promise<{ current: string; base: string | null } | ToolResult> {
+	const overlay = ctx.writes.staging.get(target.path);
+	if (overlay) return { current: overlay.proposedContent, base: overlay.baseContent };
+	if (!target.exists) return fail(`Note not found: ${target.path}`);
+	const read = await ctx.backend.readNote(target.path);
+	if (read === null) return fail(`Note not found: ${target.path}`);
+	if (!read.validUtf8) {
+		return fail(`Nothing was staged. ${target.path} holds bytes that are not valid UTF-8, and notor-mcp does not edit such a note.`);
+	}
+	return { current: read.content, base: read.content };
+}
+
+/**
+ * Stage `next` as the note's new version. `current` is the text the edit was computed
+ * from, `base` the note on disk (null for a create). `what` says what the call did, for
+ * the result ("2 replacements", "a new note").
+ */
+export function stageEdit(
+	ctx: ToolContext,
+	path: string,
+	current: string | null,
+	base: string | null,
+	next: string,
+	what: string,
+	notes: string[],
+): ToolResult {
+	const outcome = ctx.writes.staging.stage(path, base, next);
+	// The session now knows the staged text, as it would know an applied write's.
+	ctx.writes.reads.afterWrite(path, current, next);
+	if (outcome.status === "dropped") {
+		return withNotes(
+			`NOT applied, and nothing is staged for ${path} any more: with this edit the staged changes leave the note exactly as it is on disk. Nothing was written to the vault.`,
+			notes,
 		);
 	}
-	return { ...decision, decision: "approved" };
+	const { overlay } = outcome;
+	const edits = overlay.edits === 1 ? "1 staged edit" : `${overlay.edits} staged edits`;
+	return withNotes(
+		`NOT applied — call submit_for_review. Staged ${what} for ${path} (${overlay.baseContent === null ? "a new note, " : ""}${edits} in all). ` +
+			`Nothing was written to the vault: ${path} is outside the folders where writes apply at once (autoApprovePaths), so the user reviews it first. ` +
+			`read_note shows the staged version.`,
+		notes,
+	);
 }
 
 /** A note on which note a path resolved to, when it is not the path as given. */
