@@ -35,9 +35,10 @@ afterEach(async () => {
 	await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
-function backendWith(run: CliRunner, log: string[] = []) {
+function backendWith(run: CliRunner, log: string[] = [], appRunning = false) {
 	const calls: string[][] = [];
 	const backend = new ObsidianCliBackend({
+		appRunning: async () => appRunning,
 		bin: "/opt/obsidian-cli",
 		vault: "my-vault",
 		tmpDir,
@@ -434,5 +435,31 @@ describe("ObsidianCliBackend: writes", () => {
 		expect(await backendWith(writeRunner(disk, () => null, "timeout")).backend.createNote("ai/n.md", "x")).toEqual({
 			status: "exists", path: "ai/n.md",
 		});
+	});
+});
+
+describe("ObsidianCliBackend: Obsidian running without a reachable CLI", () => {
+	it("says Obsidian is not running when its process is not there, at once", async () => {
+		const { backend, calls } = backendWith(sequence(NOT_RUNNING), [], false);
+		await expect(backend.backlinks("ai/n.md")).rejects.toMatchObject({ kind: "obsidian-not-running" });
+		expect(calls).toHaveLength(1);
+	});
+
+	it("waits while Obsidian is starting, then answers", async () => {
+		const { backend, calls } = backendWith(sequence(NOT_RUNNING, NOT_RUNNING, answer("No backlinks found.\n")), [], true);
+		expect(await backend.backlinks("ai/n.md")).toEqual([]);
+		expect(calls).toHaveLength(3);
+	});
+
+	it("says to restart Obsidian when its process runs and the client never finds it", async () => {
+		const { backend } = backendWith(sequence(NOT_RUNNING), [], true);
+		await expect(backend.backlinks("ai/n.md")).rejects.toMatchObject({
+			kind: "cli-unreachable", message: expect.stringMatching(/Obsidian is running.*restart Obsidian/),
+		});
+	});
+
+	it("does the same for a write, which never ran", async () => {
+		const { backend } = backendWith(sequence(NOT_RUNNING), [], true);
+		await expect(backend.applyNote("ai/n.md", "a", "b")).rejects.toMatchObject({ kind: "cli-unreachable" });
 	});
 });

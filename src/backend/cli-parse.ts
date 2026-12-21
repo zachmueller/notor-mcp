@@ -12,6 +12,10 @@
 import { BackendError, type SearchHit } from "./types.js";
 import type { CliResult } from "./cli-runner.js";
 
+export const CLI_UNREACHABLE_MESSAGE =
+	"Obsidian is running, but its command line interface cannot be reached: the CLI's socket file " +
+	"(~/.obsidian-cli.sock) is missing. Quit and restart Obsidian, then try again.";
+
 export const NOT_RUNNING_MESSAGE =
 	"Obsidian is not running, so the vault cannot be reached. Start Obsidian and try again. " +
 	"notor-mcp does not fall back to reading the vault's files directly.";

@@ -147,6 +147,7 @@ const notes = {
 	// A real U+FFFD character: valid UTF-8, unlike the damaged file written below.
 	"Real fffd.md": "a\uFFFDb\n",
 	"excluded/Hidden.md": "Hidden links to [[Alpha]]. needle in an excluded note\n",
+	"excluded/run.json": "{}\n",
 	// For the write tools, under the approved folder.
 	"approved/Doc.md": "---\nstatus: draft # keep this comment\ntags: [a, b]\n---\n\n# Doc\n\nFirst paragraph.\nSecond   paragraph.\n",
 	"approved/Crlf.md": "one\r\ntwo\r\nthree\r\n",
@@ -596,6 +597,13 @@ try {
 		r.text,
 	);
 
+	r = await call("read_note", { path: `${DIR}/excluded/run.json` });
+	check(
+		"a file that is not Markdown under an excluded folder is refused as excluded, with its real location",
+		r.isError && r.text.includes("excludePaths") && r.text.includes(path.join(root, DIR, "excluded/run.json")),
+		r.text,
+	);
+
 	r = await call("read_note", { path: "Hidden" });
 	check("an excluded note asked for by name is refused too", r.isError && r.text.includes("excludePaths"), r.text);
 
@@ -812,14 +820,19 @@ try {
 	check("with a wrong obsidianBin, a tool says the CLI cannot be run", r.isError && /Cannot run the Obsidian CLI/.test(r.text) && /obsidianBin/.test(r.text), r.text);
 
 	// The CLI client only ever looks at `$HOME/.obsidian-cli.sock`. With HOME pointed at
-	// an empty folder it finds no socket, which is what it finds when Obsidian is quit:
-	// stderr and exit code 1, for real, without quitting anything.
+	// an empty folder it finds no socket: stderr and exit code 1, for real, without
+	// quitting anything. Obsidian's process is running, so this is the state seen on
+	// 2026-12-21, when the socket file was deleted under a running Obsidian.
 	const noSocket = await startServer(baseConfig, { HOME: emptyHome });
 	extra.push(noSocket);
 	r = await noSocket.call("read_note", { path: `${DIR}/Alpha` });
-	check("when the CLI client cannot find Obsidian (stderr, exit code 1), a tool says Obsidian is not running", r.isError && /Obsidian is not running/.test(r.text), r.text);
+	check(
+		"when the CLI client cannot find a running Obsidian (stderr, exit code 1), a tool says to restart Obsidian",
+		r.isError && /Obsidian is running, but its command line interface cannot be reached/.test(r.text) && /restart Obsidian/.test(r.text),
+		`${r.ms} ms; ${r.text}`,
+	);
 	r = await noSocket.call("search_vault", { query: "needle" });
-	check("...on every tool, not only the first call", r.isError && /Obsidian is not running/.test(r.text), r.text);
+	check("...on every tool, not only the first call", r.isError && /restart Obsidian/.test(r.text), r.text);
 } finally {
 	await server?.close();
 	for (const s of extra) await s.close();

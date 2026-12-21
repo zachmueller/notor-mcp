@@ -17,8 +17,9 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-	classifyEvalWithoutResult, classifyResult, parseBacklinks, parseProperties, parseSearch, parseVaultInfo,
+	CLI_UNREACHABLE_MESSAGE, classifyEvalWithoutResult, classifyResult, parseBacklinks, parseProperties, parseSearch, parseVaultInfo,
 } from "./cli-parse.js";
+import { obsidianProcessRunning } from "./app-process.js";
 import { runCli, type CliResult, type CliRunner } from "./cli-runner.js";
 import { APPLY, CREATE, fillSnippet, LIST, OUTLINKS, READ_NOTE, RESOLVE_LINKPATH, STAT } from "./snippets.js";
 import {
@@ -44,6 +45,8 @@ export interface ObsidianCliOptions {
 	tmpDir?: string;
 	run?: CliRunner;
 	log?: Logger;
+	/** Is Obsidian's process running? Asked when the client says it cannot find Obsidian. */
+	appRunning?: (bin: string) => Promise<boolean>;
 }
 
 interface Envelope {
@@ -108,6 +111,7 @@ export class ObsidianCliBackend implements VaultBackend {
 	private readonly tmpDir: string;
 	private readonly run: CliRunner;
 	private readonly log: Logger;
+	private readonly appRunning: (bin: string) => Promise<boolean>;
 	private root: string | undefined;
 
 	constructor(options: ObsidianCliOptions) {
@@ -120,6 +124,7 @@ export class ObsidianCliBackend implements VaultBackend {
 		this.tmpDir = options.tmpDir ?? os.tmpdir();
 		this.run = options.run ?? runCli;
 		this.log = options.log ?? silentLog;
+		this.appRunning = options.appRunning ?? obsidianProcessRunning;
 	}
 
 	// ── Plumbing ───────────────────────────────────────────────────────────────────
@@ -144,14 +149,26 @@ export class ObsidianCliBackend implements VaultBackend {
 		return result;
 	}
 
-	/** Run `attempt` again while it reports that the vault is still loading. */
+	/**
+	 * Run `attempt` again while it reports that the vault is still loading, or that the
+	 * client cannot find Obsidian although its process is running (a start takes about a
+	 * second). Neither answer means that the command ran, so a retry is safe. If
+	 * Obsidian's process is running and the client still cannot find it at the end, the
+	 * socket is gone, and the error says to restart Obsidian.
+	 */
 	private async whileLoading<T>(attempt: () => Promise<T>): Promise<T> {
 		const deadline = Date.now() + this.loadingRetryMs;
 		for (;;) {
 			try {
 				return await attempt();
 			} catch (e) {
-				if (!(e instanceof BackendError) || e.kind !== "vault-loading" || Date.now() >= deadline) throw e;
+				if (!(e instanceof BackendError)) throw e;
+				if (e.kind === "obsidian-not-running") {
+					if (!(await this.appRunning(this.bin))) throw e;
+					if (Date.now() >= deadline) throw new BackendError("cli-unreachable", CLI_UNREACHABLE_MESSAGE);
+				} else if (e.kind !== "vault-loading" || Date.now() >= deadline) {
+					throw e;
+				}
 				await sleep(this.loadingRetryIntervalMs);
 			}
 		}

@@ -16,11 +16,11 @@
 // again when it is made, because Obsidian can be quit, or its CLI switched off, while
 // the server runs. The CLI client cannot start Obsidian, so calling it is always safe.
 
-import { execFile } from "node:child_process";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { classifyResult, NOT_RUNNING_MESSAGE, parseVaultInfo } from "./backend/cli-parse.js";
+import { obsidianProcessRunning } from "./backend/app-process.js";
+import { classifyResult, CLI_UNREACHABLE_MESSAGE, NOT_RUNNING_MESSAGE, parseVaultInfo } from "./backend/cli-parse.js";
 import { runCli, type CliResult, type CliRunner } from "./backend/cli-runner.js";
 import { BackendError } from "./backend/types.js";
 
@@ -28,6 +28,8 @@ export type StartupVerdict =
 	| "ready"
 	| "obsidian-not-running"
 	| "starting"
+	/** Obsidian is running, but its CLI socket has stayed unreachable for the whole wait. */
+	| "cli-unreachable"
 	| "cli-not-enabled"
 	| "vault-unknown"
 	| "vault-loading"
@@ -76,19 +78,6 @@ export function tryConnect(socketPath: string, timeoutMs: number): Promise<strin
 	});
 }
 
-/**
- * Is Obsidian's main process in the process table? The app's executable sits next to
- * the CLI client in the app bundle. `ps` is called by its absolute path, because the
- * server inherits whatever `PATH` Claude Code was started with.
- */
-export function obsidianProcessRunning(bin: string): Promise<boolean> {
-	const appMain = path.join(path.dirname(bin), "Obsidian");
-	return new Promise((resolve) => {
-		execFile("/bin/ps", ["-axo", "comm="], { maxBuffer: 8 << 20, timeout: 2000 }, (error, stdout) => {
-			resolve(!error && stdout.split("\n").some((line) => line.trim() === appMain));
-		});
-	});
-}
 
 /** The verdict for one `vault info=name` answer. */
 export function classifyVaultInfo(result: CliResult, vault: string): StartupResult {
@@ -153,7 +142,12 @@ export async function checkStartup(options: StartupOptions): Promise<StartupResu
 		}
 		// Both of these pass by themselves within seconds, so ask again.
 		const transient = result.verdict === "starting" || result.verdict === "vault-loading";
-		if (!transient || Date.now() >= deadline) return result;
+		if (!transient) return result;
+		if (Date.now() >= deadline) {
+			// A start takes about a second. A process that has had the whole wait and
+			// still has no socket will not get one by itself.
+			return result.verdict === "starting" ? { verdict: "cli-unreachable", message: CLI_UNREACHABLE_MESSAGE } : result;
+		}
 		await sleep(retryIntervalMs);
 	}
 }

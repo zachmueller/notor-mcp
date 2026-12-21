@@ -57,9 +57,10 @@ describe("checkStartup: the recorded states", () => {
 		expect((await result).verdict).toBe("ready");
 	});
 
-	it("Obsidian starting and never getting there: starting", async () => {
+	// Seen 2026-12-21: the socket file was deleted while Obsidian kept running.
+	it("Obsidian running and its socket never appearing: CLI unreachable, restart Obsidian", async () => {
 		const { result } = check({ connect: "ENOENT", running: true });
-		expect((await result).verdict).toBe("starting");
+		expect(await result).toMatchObject({ verdict: "cli-unreachable", message: expect.stringMatching(/restart Obsidian/) });
 	});
 
 	it("CLI switched off: not enabled, and says where to switch it on", async () => {

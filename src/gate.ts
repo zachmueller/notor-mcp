@@ -88,16 +88,21 @@ export class PathGate {
 
 		const stat = await this.backend.stat(lexical.path);
 		if (stat.kind === "folder") {
-			return { decision: "refused", reason: "wrong-kind", message: `"${stat.path}" is a folder, not a note.` };
+			return (
+				(await this.excludedByPath(stat.path)) ??
+				{ decision: "refused", reason: "wrong-kind", message: `"${stat.path}" is a folder, not a note.` }
+			);
 		}
 		if (stat.kind === "file") return this.decide(stat.path, true);
 
-		// Not a note at that path. Is it another kind of file, or a name?
-		const notMarkdown = (file: string): GateDecision => ({
-			decision: "refused",
-			reason: "not-markdown",
-			message: `"${file}" is not a Markdown note. notor-mcp only works on notes (.md files).`,
-		});
+		// Not a note at that path. Is it another kind of file, or a name? An excluded
+		// path is refused as excluded first, so that the refusal gives its real location.
+		const notMarkdown = async (file: string): Promise<GateDecision> =>
+			(await this.excludedByPath(file)) ?? {
+				decision: "refused",
+				reason: "not-markdown",
+				message: `"${file}" is not a Markdown note. notor-mcp only works on notes (.md files).`,
+			};
 		if (lexical.bare !== lexical.path) {
 			const bare = await this.backend.stat(lexical.bare);
 			if (bare.kind === "file") return notMarkdown(bare.path);
@@ -120,14 +125,17 @@ export class PathGate {
 
 		const stat = await this.backend.stat(lexical.path);
 		if (stat.kind === "file") {
-			return { decision: "refused", reason: "wrong-kind", message: `"${stat.path}" is a file, not a folder.` };
+			return (
+				(await this.excludedByPath(stat.path)) ??
+				{ decision: "refused", reason: "wrong-kind", message: `"${stat.path}" is a file, not a folder.` }
+			);
 		}
 		return this.decide(stat.path, stat.kind === "folder");
 	}
 
-	/** Steps 3 to 5 on a canonical path. */
-	private async decide(canonical: string, exists: boolean): Promise<GateDecision> {
-		const excluded = (prefix: Prefix, realPath: string | null): GateDecision => ({
+	/** The `excluded` decision for a path. */
+	private excluded(canonical: string, prefix: Prefix, realPath: string | null): GateDecision {
+		return {
 			decision: "excluded",
 			path: canonical,
 			prefix: prefix.display,
@@ -137,18 +145,26 @@ export class PathGate {
 				(realPath === null
 					? ""
 					: ` Its real location is ${realPath}: read it there with the built-in Read tool if you need it.`),
-		});
+		};
+	}
 
+	/** Step 3 alone: `excluded` when the path is under `excludePaths`, otherwise null. */
+	private async excludedByPath(canonical: string): Promise<GateDecision | null> {
 		const byPath = matchPrefix(canonical, this.config.excludePaths);
-		if (byPath) {
-			let realPath: string | null = null;
-			try {
-				realPath = await this.backend.realpath(canonical);
-			} catch {
-				// The refusal stands without the real location.
-			}
-			return excluded(byPath, realPath);
+		if (!byPath) return null;
+		let realPath: string | null = null;
+		try {
+			realPath = await this.backend.realpath(canonical);
+		} catch {
+			// The refusal stands without the real location.
 		}
+		return this.excluded(canonical, byPath, realPath);
+	}
+
+	/** Steps 3 to 5 on a canonical path. */
+	private async decide(canonical: string, exists: boolean): Promise<GateDecision> {
+		const byPath = await this.excludedByPath(canonical);
+		if (byPath) return byPath;
 
 		// The safety net for a symlink that is not listed in `excludePaths`.
 		const [real, realRoot] = await Promise.all([this.backend.realpath(canonical), this.backend.realpath("")]);
@@ -166,7 +182,7 @@ export class PathGate {
 		// vault to unreviewed writes.
 		const realRelative = path.relative(realRoot, real).split(path.sep).join("/");
 		const byRealPath = matchPrefix(realRelative, this.config.excludePaths);
-		if (byRealPath) return excluded(byRealPath, real);
+		if (byRealPath) return this.excluded(canonical, byRealPath, real);
 
 		const approved =
 			matchPrefix(canonical, this.config.autoApprovePaths) !== null &&

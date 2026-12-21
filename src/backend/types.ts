@@ -142,8 +142,10 @@ export interface VaultBackend {
 }
 
 export type BackendErrorKind =
-	/** The CLI client could not reach Obsidian (stderr, exit code 1). */
+	/** The CLI client could not reach Obsidian (stderr, exit code 1), and its process is not running. */
 	| "obsidian-not-running"
+	/** The same answer from the client, while Obsidian's process is running: its socket is gone. */
+	| "cli-unreachable"
 	/** Obsidian answered that its command line interface is switched off. */
 	| "cli-not-enabled"
 	/** Obsidian has never seen a vault with the configured name. */
@@ -188,5 +190,5 @@ export class BackendError extends Error {
 
 /** Kinds that mean "Obsidian cannot serve this vault right now", as opposed to a bad call. */
 export const UNAVAILABLE_KINDS: readonly BackendErrorKind[] = [
-	"obsidian-not-running", "cli-not-enabled", "vault-unknown", "vault-loading",
+	"obsidian-not-running", "cli-unreachable", "cli-not-enabled", "vault-unknown", "vault-loading",
 ];

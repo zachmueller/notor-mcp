@@ -116,6 +116,17 @@ describe("PathGate.checkNote: canonicalisation", () => {
 		expect(await gate.checkNote("pic.png")).toMatchObject({ decision: "refused", reason: "not-markdown" });
 	});
 
+	it("refuses a file, folder or non-Markdown file under an excluded path as excluded, with its real location", async () => {
+		const { gate } = setup({ files: { ...FILES, "shared/carp/run.json": "{}", "shared/carp/dir.md/x.md": "x" } });
+		expect(await gate.checkNote("shared/carp/run.json")).toMatchObject({
+			decision: "excluded", path: "shared/carp/run.json", realPath: "/vault/shared/carp/run.json",
+		});
+		expect(await gate.checkNote("run.json")).toMatchObject({ decision: "excluded", path: "shared/carp/run.json" });
+		expect(await gate.checkNote("shared/carp/dir.md")).toMatchObject({ decision: "excluded", path: "shared/carp/dir.md" });
+		expect(await gate.checkFolder("shared/carp/Readme.md")).toMatchObject({ decision: "excluded", path: "shared/carp/Readme.md" });
+		expect(await gate.checkNote("shared/notor/docs/vault-tools.md")).toMatchObject({ realPath: "/repos/notor/docs/vault-tools.md" });
+	});
+
 	it("refuses a folder given as a note", async () => {
 		const { gate } = setup({ files: { ...FILES, "odd.md/inner.md": "x" } });
 		expect(await gate.checkNote("odd.md")).toMatchObject({ decision: "refused", reason: "wrong-kind" });
