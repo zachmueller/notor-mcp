@@ -67,6 +67,7 @@ describe("checkStartup: the recorded states", () => {
 		const { result, calls } = check({ connect: "ok", answers: [NOT_ENABLED] });
 		expect(await result).toMatchObject({ verdict: "cli-not-enabled" });
 		expect((await result).message).toMatch(/Settings > General/);
+		expect((await result).message).toMatch(/another Obsidian process may hold the CLI's socket/);
 		expect(calls).toHaveLength(1);
 	});
 

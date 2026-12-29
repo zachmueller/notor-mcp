@@ -20,9 +20,14 @@ export const NOT_RUNNING_MESSAGE =
 	"Obsidian is not running, so the vault cannot be reached. Start Obsidian and try again. " +
 	"notor-mcp does not fall back to reading the vault's files directly.";
 
+// The sentence can come from another Obsidian process rather than the user's setting:
+// any Obsidian started with --user-data-dir (a plugin's e2e test, say) takes over
+// ~/.obsidian-cli.sock, and its profile has the CLI off. Seen twice on 2026-12-21.
 export const NOT_ENABLED_MESSAGE =
-	"Obsidian's command line interface is switched off. Turn it on in Obsidian under " +
-	"Settings > General > Command line interface, then try again.";
+	"Obsidian answered that its command line interface is switched off. Turn it on in Obsidian " +
+	"under Settings > General, option \"Command line interface\", then try again. If it is already " +
+	"on, another Obsidian process may hold the CLI's socket (~/.obsidian-cli.sock), such as one a " +
+	"plugin's tests started with --user-data-dir: quit that process, then restart Obsidian.";
 
 export const vaultUnknownMessage = (vault: string) =>
 	`Obsidian does not know a vault named "${vault}". Check "vault" in the notor-mcp config: ` +
