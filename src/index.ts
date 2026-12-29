@@ -3,9 +3,15 @@
 //   notor-mcp [--config <path>]   -> stdio MCP server (what Claude Code launches)
 //   notor-mcp review <id> [--config <path>]
 //                                 -> serve a pending review in the browser, apply what the
-//                                    user confirms, and exit (what submit_for_review starts)
+//                                    user confirms (or drop it at Discard), and exit (what
+//                                    submit_for_review starts)
+//   notor-mcp review [--config <path>]
+//                                 -> list the pending reviews (on stdout)
+//   notor-mcp review --discard <id> [--config <path>]
+//                                 -> discard a pending review without opening it
 //
-// stdout belongs to the MCP protocol. Everything else goes to stderr.
+// In the server, stdout belongs to the MCP protocol and everything else goes to stderr.
+// The review command never speaks MCP; its list and discard report go to stdout.
 
 import { randomBytes } from "node:crypto";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";

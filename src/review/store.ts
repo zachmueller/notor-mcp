@@ -55,17 +55,28 @@ export interface ReviewResult {
 	notes: NoteResult[];
 }
 
+export type ReviewStatus = "pending" | "confirmed" | "discarded";
+
+/** Who discarded a review: the page's Discard button, or `notor-mcp review --discard`. */
+export interface Discarded {
+	at: string;
+	by: "page" | "command";
+}
+
 export interface Review {
 	version: typeof REVIEW_FILE_VERSION;
 	id: string;
-	status: "pending" | "confirmed";
+	status: ReviewStatus;
 	createdAt: string;
 	/** The server process (session) that submitted it. */
 	session: string;
 	/** The vault the paths belong to. */
 	vault: string;
 	notes: ReviewNote[];
+	/** Null until Confirm. A discarded review has none. */
 	result: ReviewResult | null;
+	/** When and how a discarded review was discarded. Only on a discarded review. */
+	discarded?: Discarded;
 }
 
 export class ReviewFileError extends Error {
@@ -168,7 +179,9 @@ function checkReview(raw: unknown, file: string, id: string): Review {
 	const r = raw as Record<string, unknown>;
 	if (r["version"] !== REVIEW_FILE_VERSION) return bad(`version ${String(r["version"])}, expected ${REVIEW_FILE_VERSION}`);
 	if (r["id"] !== id) return bad(`its id is ${String(r["id"])}`);
-	if (r["status"] !== "pending" && r["status"] !== "confirmed") return bad(`unknown status ${String(r["status"])}`);
+	if (r["status"] !== "pending" && r["status"] !== "confirmed" && r["status"] !== "discarded") {
+		return bad(`unknown status ${String(r["status"])}`);
+	}
 	if (!isString(r["createdAt"]) || !isString(r["session"]) || !isString(r["vault"])) return bad("createdAt, session or vault is missing");
 	const notes = r["notes"];
 	if (!Array.isArray(notes) || notes.length === 0) return bad("it has no notes");
@@ -182,7 +195,65 @@ function checkReview(raw: unknown, file: string, id: string): Review {
 	if (r["result"] !== null && (typeof r["result"] !== "object" || !Array.isArray((r["result"] as Record<string, unknown>)["notes"]))) {
 		bad("its result is malformed");
 	}
+	if (r["status"] === "discarded") {
+		const d = r["discarded"] as Record<string, unknown> | undefined;
+		if (typeof d !== "object" || d === null || !isString(d["at"]) || (d["by"] !== "page" && d["by"] !== "command")) {
+			bad("it is discarded, but does not say when or how");
+		}
+	}
 	return raw as Review;
+}
+
+/**
+ * Mark a pending review discarded. Its notes are released: no gated edit is refused
+ * for them any more. The file stays, with the note text, until it is pruned.
+ */
+export async function discardReview(
+	dir: string,
+	id: string,
+	by: Discarded["by"],
+	now: Date = new Date(),
+): Promise<{ status: "discarded"; review: Review } | { status: "missing" } | { status: "not-pending"; review: Review }> {
+	const review = await readReview(dir, id);
+	if (review === null) return { status: "missing" };
+	if (review.status !== "pending") return { status: "not-pending", review };
+	const discarded: Review = { ...review, status: "discarded", discarded: { at: now.toISOString(), by } };
+	await saveReview(dir, discarded);
+	return { status: "discarded", review: discarded };
+}
+
+/** A review file that could not be read, while listing. */
+export interface UnreadableReview {
+	id: string;
+	error: string;
+}
+
+/**
+ * Every review in the folder, oldest first, and the files that could not be read. A
+ * folder that does not exist holds none.
+ */
+export async function listReviews(dir: string): Promise<{ reviews: Review[]; unreadable: UnreadableReview[] }> {
+	let names: string[];
+	try {
+		names = await fs.readdir(dir);
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code === "ENOENT") return { reviews: [], unreadable: [] };
+		throw e;
+	}
+	const reviews: Review[] = [];
+	const unreadable: UnreadableReview[] = [];
+	for (const name of names.sort()) {
+		const m = /^(r-[0-9a-z]+)\.json$/.exec(name);
+		if (!m?.[1] || !REVIEW_ID.test(m[1])) continue;
+		try {
+			const review = await readReview(dir, m[1]);
+			if (review) reviews.push(review);
+		} catch (e) {
+			unreadable.push({ id: m[1], error: (e as Error).message });
+		}
+	}
+	reviews.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+	return { reviews, unreadable };
 }
 
 // ── Which process serves a review ─────────────────────────────────────────────────

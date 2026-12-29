@@ -51,7 +51,7 @@ async function connect() {
 }
 
 describe("the MCP server", () => {
-	it("offers the six read tools, the three write tools, submit_for_review and get_review_result, with Notor's names and descriptions", async () => {
+	it("offers the six read tools, the three write tools and the four staging and review tools, with Notor's names and descriptions", async () => {
 		const { client } = await connect();
 		const { tools } = await client.listTools();
 		expect(Object.fromEntries(tools.map((t) => [t.name, t.description]))).toEqual({
@@ -68,8 +68,12 @@ describe("the MCP server", () => {
 			update_frontmatter: "Add, modify, or remove specific frontmatter properties.",
 			submit_for_review:
 				"Submit every note with staged edits (NOT yet applied) to the user as one batch for review in the browser. Returns a review id at once; nothing is written until the user confirms.",
+			list_staged:
+				"List the notes with staged edits (NOT yet applied) in this session, and the submitted reviews that are still waiting for the user, from any session.",
+			discard_staged:
+				"Discard staged edits (NOT yet applied) in this session: those of the notes in `paths`, or all of them. Nothing in the vault changes. Submitted reviews are not affected.",
 			get_review_result:
-				"Get the result of a review submitted with submit_for_review: per note applied, modified (with the user's changes as a diff), rejected or failed (with the reason), or pending if the user has not confirmed it yet.",
+				"Get the result of a review submitted with submit_for_review: per note applied, modified (with the user's changes as a diff), rejected or failed (with the reason); or that the user discarded it; or pending if the user has not confirmed it yet.",
 		});
 	});
 
@@ -95,6 +99,8 @@ describe("the MCP server", () => {
 			write_note: { all: ["content", "path"], required: ["path", "content"] },
 			replace_in_note: { all: ["changes", "path"], required: ["path", "changes"] },
 			update_frontmatter: { all: ["path", "remove", "set"], required: ["path"] },
+			list_staged: { all: [], required: [] },
+			discard_staged: { all: ["paths"], required: [] },
 			submit_for_review: { all: [], required: [] },
 			get_review_result: { all: ["review_id"], required: ["review_id"] },
 		});
@@ -119,6 +125,7 @@ describe("the MCP server", () => {
 		expect(instructions).toMatch(/Never write to the vault with Bash/);
 		expect(instructions).toMatch(/a later notor-mcp response says so\. Then call get_review_result once with its id/);
 		expect(instructions).toContain("Don't poll it");
+		expect(instructions).toContain("never open, confirm or discard a review yourself");
 	});
 
 	it("applies a write over the protocol, and stages one outside autoApprovePaths", async () => {

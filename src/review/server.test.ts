@@ -10,7 +10,7 @@ import { MemoryChangeLog } from "../change-log.js";
 import { PathGate } from "../gate.js";
 import { parsePrefix } from "../paths.js";
 import { startReviewServer, type RunningReview } from "./server.js";
-import { createReview, readReview, type Review } from "./store.js";
+import { createReview, discardReview, readReview, type Review } from "./store.js";
 
 // The review server over real HTTP on loopback, without a browser.
 
@@ -183,6 +183,59 @@ describe("the review server", () => {
 
 		expect((await request(`${prefix}confirm`, json({ loadId, finals }))).status).toBe(409);
 		expect(backend.writes).toHaveLength(2);
+	});
+
+	it("takes Discard only as a JSON POST from its own origin, for a page it served", async () => {
+		const { request, prefix, json, load, reviewsDir, review } = await setup();
+		const { loadId } = await load();
+		expect((await request(`${prefix}discard`)).status).toBe(405);
+		expect((await request(`${prefix}discard`, { ...json({ loadId }), headers: { "Content-Type": "text/plain" } })).status).toBe(415);
+		expect((await request(`${prefix}discard`, { ...json({ loadId }), headers: { "Content-Type": "application/json", Origin: "http://evil.example" } })).status).toBe(403);
+		expect((await request(`${prefix}discard`, json({ loadId: "stale" }))).status).toBe(409);
+		expect((await request(`/r/${"x".repeat(32)}/discard`, json({ loadId }))).status).toBe(404);
+		expect((await readReview(reviewsDir, review.id))?.status).toBe("pending");
+	});
+
+	it("on Discard marks the review discarded by the page, writes nothing, and finishes", async () => {
+		const { request, prefix, json, load, running, backend, changeLog, review, reviewsDir, host } = await setup();
+		const { loadId } = await load();
+		const r = await request(`${prefix}discard`, { ...json({ loadId }), headers: { "Content-Type": "application/json", Origin: `http://${host}` } });
+		expect(r.status).toBe(200);
+		const finished = await running.done;
+		expect(finished.status).toBe("discarded");
+		const saved = (await readReview(reviewsDir, review.id)) as Review;
+		expect(saved).toMatchObject({ status: "discarded", result: null, discarded: { by: "page", at: expect.any(String) } });
+		expect(saved.notes).toEqual(review.notes);
+		expect(backend.writes).toEqual([]);
+		expect(changeLog.entries).toEqual([]);
+		// Nothing more is taken.
+		expect((await request(`${prefix}confirm`, json({ loadId, finals: ["ONE\ntwo\nTHREE\n", "B\n", "# New\n"] }))).status).toBe(409);
+		expect((await request(`${prefix}discard`, json({ loadId }))).status).toBe(409);
+		expect(backend.writes).toEqual([]);
+	});
+
+	it("refuses Confirm and Discard for a review that was discarded on disk after the page loaded", async () => {
+		const { request, prefix, json, load, backend, review, reviewsDir } = await setup();
+		const { loadId } = await load();
+		await discardReview(reviewsDir, review.id, "command");
+		const c = await request(`${prefix}confirm`, json({ loadId, finals: ["ONE\ntwo\nTHREE\n", "B\n", "# New\n"] }));
+		expect([c.status, c.body]).toEqual([409, "This review was discarded elsewhere, so nothing was done."]);
+		expect((await request(`${prefix}discard`, json({ loadId }))).status).toBe(409);
+		expect(backend.writes).toEqual([]);
+		expect((await readReview(reviewsDir, review.id))?.discarded?.by).toBe("command");
+	});
+
+	it("lets only one of Confirm and Discard through when both arrive at once", async () => {
+		const { request, prefix, json, load, backend, review, reviewsDir } = await setup();
+		const { loadId } = await load();
+		const [c, d] = await Promise.all([
+			request(`${prefix}confirm`, json({ loadId, finals: ["ONE\ntwo\nTHREE\n", "B\n", "# New\n"] })),
+			request(`${prefix}discard`, json({ loadId })),
+		]);
+		expect([c.status, d.status].sort()).toEqual([200, 409]);
+		const saved = await readReview(reviewsDir, review.id);
+		expect(saved?.status).toBe(c.status === 200 ? "confirmed" : "discarded");
+		expect(backend.writes.length > 0).toBe(c.status === 200);
 	});
 
 	it("refuses to serve a review that is not pending", async () => {

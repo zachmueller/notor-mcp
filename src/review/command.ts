@@ -1,13 +1,19 @@
-// `notor-mcp review <id> [--config <path>]`: serve one pending review in the browser,
-// apply what the reviewer confirms, save the result in the review file, and exit.
+// `notor-mcp review` from the command line:
 //
-// `submit_for_review` starts this command detached, with no stdio. Run by hand, it
+//   notor-mcp review <id>            serve one pending review in the browser, apply what
+//                                    the reviewer confirms (or drop it at Discard), save
+//                                    the outcome in the review file, and exit
+//   notor-mcp review                 list the pending reviews of the config's vault
+//   notor-mcp review --discard <id>  discard a pending review without opening its page
+//
+// `submit_for_review` starts the first form detached, with no stdio. Run by hand, it
 // opens a pending review again. Its log goes to stderr, which is nowhere when it was
-// started detached; what matters ends up in the review file.
+// started detached; what matters ends up in the review file. The list and the discard
+// are for a person to read, so they print to stdout: this command never speaks MCP.
 //
-// Step 5 exits on Confirm. Closing the tab without confirming leaves the process
+// The served form exits on Confirm or Discard. Closing the tab leaves the process
 // running until `MAX_SERVE_MS` after it started (one hour, decided 2026-12-30; the
-// heartbeat exit is step 6). The review stays pending either way, and the same command
+// heartbeat exit is part 4 of step 6). The review stays pending, and the same command
 // opens it again.
 
 import { spawn } from "node:child_process";
@@ -16,13 +22,20 @@ import { FileChangeLog } from "../change-log.js";
 import { loadConfig, resolveConfigPath } from "../config.js";
 import { PathGate } from "../gate.js";
 import type { Logger } from "../log.js";
+import { ID_PLACEHOLDER, reviewCommand } from "./launch.js";
+import { describePending, describeUnreadable, pendingReviews } from "./list.js";
 import { startReviewServer } from "./server.js";
-import { claimServing, readReview, readServing, releaseServing, REVIEW_ID } from "./store.js";
+import { claimServing, discardReview, readReview, readServing, releaseServing, REVIEW_ID } from "./store.js";
 
 /** The longest a review process serves a page, counted from its start, if nobody confirms it. */
 export const MAX_SERVE_MS = 60 * 60 * 1000;
 
-const USAGE = "usage: notor-mcp review <id> [--config <path>]   (ids look like r-7k2f)";
+const USAGE =
+	"usage: notor-mcp review [<id> | --discard <id>] [--config <path>]   (ids look like r-7k2f; with no id, lists the pending reviews)";
+
+/** Where the list and the discard report go: stdout, one line at a time. */
+export type Output = (line: string) => void;
+const stdout: Output = (line) => { process.stdout.write(`${line}\n`); };
 
 /** Open a URL in the default browser. macOS only; elsewhere the URL is logged. */
 function openBrowser(url: string, log: Logger): void {
@@ -36,19 +49,29 @@ function openBrowser(url: string, log: Logger): void {
 }
 
 /** Returns the exit code. */
-export async function runReviewCommand(argv: readonly string[], env: NodeJS.ProcessEnv, log: Logger): Promise<number> {
-	const positional = argv.filter((a, i) => a !== "--config" && argv[i - 1] !== "--config");
-	const id = positional[1];
-	if (id === undefined || positional.length > 2) {
+export async function runReviewCommand(
+	argv: readonly string[],
+	env: NodeJS.ProcessEnv,
+	log: Logger,
+	out: Output = stdout,
+): Promise<number> {
+	const rest = argv.slice(1).filter((a, i, all) => a !== "--config" && all[i - 1] !== "--config");
+	const discard = rest.includes("--discard");
+	const positional = rest.filter((a) => a !== "--discard");
+	const id = positional[0];
+	if (positional.length > 1 || rest.filter((a) => a === "--discard").length > 1 || (discard && id === undefined)) {
 		log(USAGE);
 		return 2;
 	}
-	if (!REVIEW_ID.test(id)) {
+	if (id !== undefined && !REVIEW_ID.test(id)) {
 		log(`"${id}" is not a review id. ${USAGE}`);
 		return 2;
 	}
 
-	const config = await loadConfig(resolveConfigPath(argv, env));
+	const configPath = resolveConfigPath(argv, env);
+	const config = await loadConfig(configPath);
+	if (id === undefined) return listPending(config.reviewsDir, config.vault, configPath, out);
+
 	const review = await readReview(config.reviewsDir, id);
 	if (review === null) {
 		log(`there is no review ${id} in ${config.reviewsDir}`);
@@ -62,6 +85,7 @@ export async function runReviewCommand(argv: readonly string[], env: NodeJS.Proc
 		log(`review ${id} is for the vault "${review.vault}", and this config is for "${config.vault}"`);
 		return 1;
 	}
+	if (discard) return discardOne(config.reviewsDir, id, log, out);
 
 	// Another process may serve it already: then show that page instead.
 	const other = await readServing(config.reviewsDir, id);
@@ -98,12 +122,51 @@ export async function runReviewCommand(argv: readonly string[], env: NodeJS.Proc
 
 	let timer: NodeJS.Timeout | undefined;
 	const outcome = await Promise.race([
-		running.done.then(() => "confirmed" as const),
+		running.done.then((r) => r.status),
 		new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), MAX_SERVE_MS); }),
 	]);
 	clearTimeout(timer);
 	await release();
 	await running.close();
-	log(outcome === "confirmed" ? `review ${id} confirmed` : `review ${id} was not confirmed in time; it stays pending`);
+	log(outcome === "timeout" ? `review ${id} was not confirmed in time; it stays pending` : `review ${id} ${outcome}`);
+	return 0;
+}
+
+async function listPending(dir: string, vault: string, configPath: string, out: Output): Promise<number> {
+	const { pending, unreadable, otherVaults } = await pendingReviews(dir, vault);
+	if (pending.length === 0 && unreadable.length === 0) {
+		out(`No pending reviews for the vault "${vault}".`);
+	} else {
+		out(`${pending.length} pending review${pending.length === 1 ? "" : "s"} for the vault "${vault}":`);
+		for (const entry of [...describePending(pending, { now: new Date() }), ...describeUnreadable(unreadable)]) out(entry);
+		if (pending.length > 0) {
+			out("");
+			out(`To open one:                    ${reviewCommand(configPath, ["review", ID_PLACEHOLDER])}`);
+			out(`To discard one without opening: ${reviewCommand(configPath, ["review", "--discard", ID_PLACEHOLDER])}`);
+		}
+	}
+	if (otherVaults > 0) out(`(${otherVaults} pending review${otherVaults === 1 ? "" : "s"} for other vaults not listed.)`);
+	return 0;
+}
+
+async function discardOne(dir: string, id: string, log: Logger, out: Output): Promise<number> {
+	// A page that is open could be confirming right now: the reviewer discards it there.
+	const serving = await readServing(dir, id);
+	if (serving) {
+		log(`review ${id} is open in process ${serving.pid}; discard it with the Discard button on its page. Nothing was discarded.`);
+		return 1;
+	}
+	const outcome = await discardReview(dir, id, "command");
+	if (outcome.status === "missing") {
+		log(`there is no review ${id} in ${dir}`);
+		return 1;
+	}
+	if (outcome.status === "not-pending") {
+		log(`review ${id} is ${outcome.review.status} already; there is nothing to do`);
+		return 1;
+	}
+	const notes = outcome.review.notes;
+	out(`Discarded review ${id} (${notes.length} note${notes.length === 1 ? "" : "s"}). Nothing was written, and its notes can be edited again:`);
+	for (const n of notes) out(`    ${n.path}${n.baseContent === null ? " (new note)" : ""}`);
 	return 0;
 }

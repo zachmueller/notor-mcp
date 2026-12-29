@@ -7,8 +7,10 @@ import { MemoryChangeLog } from "../change-log.js";
 import { PathGate } from "../gate.js";
 import { parsePrefix } from "../paths.js";
 import { RecordingReviewLauncher } from "../review/launch.js";
-import { readReview } from "../review/store.js";
+import { claimServing, createReview, readReview, saveReview } from "../review/store.js";
 import { newWriteState, runTool, type ToolContext, type ToolResult } from "./context.js";
+import * as discardStaged from "./discard-staged.js";
+import * as listStaged from "./list-staged.js";
 import * as readFrontmatter from "./read-frontmatter.js";
 import * as readNote from "./read-note.js";
 import * as replaceInNote from "./replace-in-note.js";
@@ -381,5 +383,119 @@ describe("submit_for_review", () => {
 		await call(writeNote, { path: "notes/New", content: "x" });
 		const r = await call(submitForReview, {});
 		expect(r.blocks[1]).toMatch(/no browser was opened \(review\.openBrowser is false in the config\): its address is in .*\/reviews\/r-[0-9a-z]{4}\.serving\.json/);
+	});
+});
+
+describe("list_staged", () => {
+	it("says when nothing is staged and no review is waiting", async () => {
+		const { call } = await setup();
+		expect(await call(listStaged, {})).toEqual({
+			blocks: ["Nothing is staged in this session.", "No submitted review is waiting for the user."],
+		});
+	});
+
+	it("lists this session's overlays and every pending review of this vault, with the commands for the user", async () => {
+		const { call, reviews } = await setup();
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] });
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "beta", new_text: "BETA" }] });
+		await call(writeNote, { path: "notes/New", content: "new\n" });
+		const mine = /as (r-[0-9a-z]{4})/.exec((await call(submitForReview, {})).blocks[0] ?? "")?.[1] ?? "";
+		await call(writeNote, { path: "notes/Later", content: "later\n" });
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "gamma", new_text: "GAMMA" }] });
+
+		const draft = {
+			version: 1 as const, status: "pending" as const, session: "s-other", vault: "test-vault", result: null,
+			notes: [{ path: "notes/Journal.md", baseContent: "x", baseHash: null, proposedContent: "y" }],
+		};
+		const theirs = await createReview(reviews.dir, { ...draft, createdAt: new Date(Date.now() - 2 * 86_400_000).toISOString() });
+		const done = await createReview(reviews.dir, { ...draft, createdAt: new Date().toISOString() });
+		await saveReview(reviews.dir, { ...done, status: "discarded", discarded: { at: "x", by: "page" } });
+		await createReview(reviews.dir, { ...draft, createdAt: new Date().toISOString(), vault: "other-vault" });
+		await claimServing(reviews.dir, theirs.id, { pid: process.pid, url: "http://127.0.0.1:1/r/secret/", startedAt: "x" });
+
+		const r = await call(listStaged, {});
+		expect(r.isError).toBeUndefined();
+		expect(r.blocks[0]).toBe(
+			"Staged in this session, NOT applied and not submitted: 2 notes\n- notes/Later.md (new note, 1 staged edit)\n- notes/Plain.md (1 staged edit)",
+		);
+		const mineReview = await readReview(reviews.dir, mine);
+		expect(r.blocks[1]).toBe(
+			"Submitted reviews waiting for the user (pending), from any session: 2 reviews. Their notes can't be edited until each is confirmed or discarded.\n" +
+				`- ${theirs.id}: submitted ${theirs.createdAt} (2 days ago), page open (process ${process.pid}), 1 note\n    notes/Journal.md\n` +
+				`- ${mine}: submitted ${mineReview?.createdAt} (just now), by this session, page not open, 2 notes\n    notes/Plain.md\n    notes/New.md (new note)`,
+		);
+		expect(r.blocks[2]?.split("\n")).toEqual([
+			"[notor-mcp] Staged edits are lost when the MCP restarts. Call submit_for_review to send them, or discard_staged to drop them.",
+			"[notor-mcp] To open a review, the user runs: notor-mcp review <id>",
+			"[notor-mcp] To discard one without opening it, the user runs: notor-mcp review --discard <id>",
+			"[notor-mcp] Only the user opens, confirms or discards a review: do not run these commands yourself.",
+			"[notor-mcp] 1 pending review for other vaults is not listed.",
+		]);
+		expect(r.blocks.join("\n")).not.toContain("secret");
+	});
+
+	it("names a review file it cannot read", async () => {
+		const { call, reviews } = await setup();
+		await fs.mkdir(reviews.dir, { recursive: true });
+		await fs.writeFile(path.join(reviews.dir, "r-dead.json"), "{");
+		const r = await call(listStaged, {});
+		expect(r.blocks[1]).toMatch(/^Submitted reviews waiting for the user \(pending\), from any session: 0 reviews\..*\n- r-dead: could not be read \(.*not valid JSON/s);
+	});
+});
+
+describe("discard_staged", () => {
+	it("with nothing staged, says so", async () => {
+		const { call } = await setup();
+		const r = await call(discardStaged, {});
+		expect(r).toEqual({ blocks: ["Nothing is staged in this session, so nothing was discarded. (Staged edits are also lost when the MCP restarts.)"] });
+	});
+
+	it("drops every overlay, writes nothing, and leaves submitted reviews alone", async () => {
+		const { call, ctx, backend, reviews } = await setup();
+		await call(writeNote, { path: "notes/Old", content: "old\n" });
+		const id = /as (r-[0-9a-z]{4})/.exec((await call(submitForReview, {})).blocks[0] ?? "")?.[1] ?? "";
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] });
+		await call(writeNote, { path: "notes/New", content: "new\n" });
+		const r = await call(discardStaged, {});
+		expect(r.blocks).toEqual([
+			"Discarded the staged edits of 2 notes. They were never applied, and nothing in the vault changed.\n- notes/Plain.md\n- notes/New.md (new note)",
+			"[notor-mcp] Read a note again before overwriting it with write_note.",
+		]);
+		expect(ctx.writes.staging.size).toBe(0);
+		expect(backend.writes).toEqual([]);
+		expect((await readReview(reviews.dir, id))?.status).toBe("pending");
+		expect((await call(readNote, { path: "notes/Plain" })).blocks).toEqual(["alpha\nbeta\ngamma\n"]);
+	});
+
+	it("drops only the notes named, by path as written or in another case, and says which had nothing staged", async () => {
+		const { call, ctx } = await setup();
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] });
+		await call(writeNote, { path: "notes/New", content: "new\n" });
+		await call(updateFrontmatter, { path: "notes/Journal", set: { status: "done" } });
+		const r = await call(discardStaged, { paths: ["notes/plain", "notes/New.md", "notes/Nothing", "../x"] });
+		expect(r.isError).toBeUndefined();
+		expect(r.blocks[0]).toBe("Discarded the staged edits of 2 notes. They were never applied, and nothing in the vault changed.\n- notes/Plain.md\n- notes/New.md (new note)");
+		expect(r.blocks[1]).toMatch(/^\[notor-mcp\] Not discarded: notes\/Nothing: nothing is staged for it\.\n\[notor-mcp\] Not discarded: \.\.\/x: .*\n\[notor-mcp\] Read a note again/);
+		expect(ctx.writes.staging.list().map((o) => o.path)).toEqual(["notes/Journal.md"]);
+	});
+
+	it("is an error when none of the paths named had anything staged, or paths is empty", async () => {
+		const { call, ctx } = await setup();
+		await call(writeNote, { path: "notes/New", content: "new\n" });
+		const r = await call(discardStaged, { paths: ["notes/Other"] });
+		expect(r).toEqual({ blocks: ["Nothing was discarded.", "[notor-mcp] Not discarded: notes/Other: nothing is staged for it."], isError: true });
+		expect((await call(discardStaged, { paths: [] })).isError).toBe(true);
+		expect(ctx.writes.staging.size).toBe(1);
+	});
+
+	it("makes an overwrite need a fresh read, since the session last saw the staged text", async () => {
+		const { call, disk } = await setup();
+		await call(readNote, { path: "notes/Plain" });
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] });
+		await call(discardStaged, {});
+		const w = await call(writeNote, { path: "notes/Plain", content: "whole new\n" });
+		expect(w.isError).toBe(true);
+		expect(text(w)).toMatch(/read it/i);
+		expect(await disk("notes/Plain.md")).toBe("alpha\nbeta\ngamma\n");
 	});
 });

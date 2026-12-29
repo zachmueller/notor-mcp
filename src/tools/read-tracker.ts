@@ -18,6 +18,11 @@ export class ReadTracker {
 		this.seen.set(path, content);
 	}
 
+	/** Forget what the session saw of a note, after its staged edits were discarded. */
+	forget(path: string): void {
+		this.seen.delete(path);
+	}
+
 	/** The text last read or written through this session, or undefined. */
 	get(path: string): string | undefined {
 		return this.seen.get(path);

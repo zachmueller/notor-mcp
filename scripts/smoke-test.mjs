@@ -29,6 +29,7 @@
 // NOTOR_SMOKE_READS sets how many sequential read_note calls to make (default 600).
 // The CLI client hangs on about 1 call in 400, so a few of them should hit it.
 
+import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -549,6 +550,145 @@ async function stagingChecks({ call }) {
 	);
 }
 
+/** `notor-mcp review …` from the command line, with a bare PATH. */
+async function reviewCli(...args) {
+	const config = path.join(tmpBase, "review-cli-config.json");
+	await fs.writeFile(config, j(baseConfig));
+	return new Promise((resolve) => {
+		execFile(process.execPath, [SERVER, "review", ...args, "--config", config], { env: { PATH: "/nonexistent", HOME: os.homedir() }, timeout: 20_000 },
+			(error, stdout, stderr) => resolve({ code: error ? (error.code ?? 1) : 0, stdout, stderr }));
+	});
+}
+
+const pidGone = (pid) => {
+	try { process.kill(pid, 0); return false; } catch { return true; }
+};
+
+async function discardChecks({ call }) {
+	let r;
+	const reviewsDir = baseConfig.reviewsDir;
+	const keep = await disk(`${S}/Reject.md`);
+	const changesBefore = (await changeLines()).length;
+
+	// ── Discard on the page ──────────────────────────────────────────────────────
+	await call("replace_in_note", { path: `${S}/Reject`, changes: [{ old_text: "keep me", new_text: "discard me" }] });
+	r = await call("submit_for_review", {});
+	const id1 = /^Submitted for review as (r-[0-9a-z]{4})/.exec(r.blocks[0])?.[1];
+	const serving = id1 ? JSON.parse(await fs.readFile(path.join(reviewsDir, `${id1}.serving.json`), "utf8")) : null;
+	if (!id1 || !serving) {
+		check("a second review is submitted and served", false, j(r.blocks));
+		return;
+	}
+	r = await call("list_staged", {});
+	check(
+		"list_staged lists the pending review on disk: id, by this session, page open with the process, its note; the commands are for the user; no URL",
+		!r.isError && r.blocks[0] === "Nothing is staged in this session." &&
+			new RegExp(`- ${id1}: submitted \\S+ \\(just now\\), by this session, page open \\(process ${serving.pid}\\), 1 note\\n    ${S}/Reject\\.md`).test(r.blocks[1]) &&
+			/To discard one without opening it, the user runs: .* review --discard <id> --config /.test(r.text) &&
+			/do not run these commands yourself/.test(r.text) && !/http:/.test(r.text),
+		`${r.ms} ms; ${scrub(r.blocks[1] ?? "")}`,
+	);
+	let cli = await reviewCli("--discard", id1);
+	check(
+		"notor-mcp review --discard refuses a review whose page is open, and it stays pending",
+		cli.code === 1 && /is open in process \d+; discard it with the Discard button on its page/.test(cli.stderr) &&
+			JSON.parse(await fs.readFile(path.join(reviewsDir, `${id1}.json`), "utf8")).status === "pending",
+		`exit ${cli.code}; ${cli.stderr.trim()}`,
+	);
+
+	const url = serving.url;
+	const port = new URL(url).port;
+	const data = JSON.parse((await httpRequest(`${url}review.json`)).body);
+	const t0 = performance.now();
+	const discard = await httpRequest(`${url}discard`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", Origin: `http://127.0.0.1:${port}` },
+		body: j({ loadId: data.loadId }),
+	});
+	const ms = Math.round(performance.now() - t0);
+	await waitFor("the review process to exit after Discard", async () => pidGone(serving.pid), 10_000).catch(() => {});
+	const saved = JSON.parse(await fs.readFile(path.join(reviewsDir, `${id1}.json`), "utf8"));
+	const servingLeft = await fs.access(path.join(reviewsDir, `${id1}.serving.json`)).then(() => true, () => false);
+	check(
+		"Discard on the page marks the review discarded by the page, writes nothing, and the review process exits",
+		discard.status === 200 && saved.status === "discarded" && saved.discarded?.by === "page" && saved.result === null &&
+			(await disk(`${S}/Reject.md`)) === keep && (await changeLines()).length === changesBefore && pidGone(serving.pid) && !servingLeft,
+		`${ms} ms; ${discard.status}; ${j({ status: saved.status, by: saved.discarded?.by, exited: pidGone(serving.pid), servingLeft })}`,
+	);
+	r = await call("list_vault", { path: S });
+	const n = r.blocks.find((b) => /discarded — call get_review_result/.test(b));
+	check("the next response says the review was discarded", n === `[notor-mcp] review ${id1} discarded — call get_review_result`, j(n));
+	r = await call("get_review_result", { review_id: id1 });
+	check(
+		"get_review_result says it was discarded on the review page and nothing was written, and the notice ends",
+		!r.isError && new RegExp(`^Review ${id1} was discarded by the user at \\S+, on the review page\\. Nothing in it was written\\.`).test(r.blocks[0]) &&
+			!r.blocks.some((b) => /discarded — call/.test(b)),
+		j(r.blocks[0]),
+	);
+
+	// ── A page closed without deciding, then discarded from the command line ────
+	await call("replace_in_note", { path: `${S}/Reject`, changes: [{ old_text: "keep me", new_text: "left pending" }] });
+	r = await call("submit_for_review", {});
+	const id2 = /^Submitted for review as (r-[0-9a-z]{4})/.exec(r.blocks[0])?.[1];
+	const serving2 = id2 ? JSON.parse(await fs.readFile(path.join(reviewsDir, `${id2}.serving.json`), "utf8")) : null;
+	if (!id2 || !serving2) {
+		check("a third review is submitted and served", false, j(r.blocks));
+		return;
+	}
+	process.kill(serving2.pid, "SIGTERM");
+	await waitFor("the review process to stop on SIGTERM", async () => pidGone(serving2.pid), 10_000).catch(() => {});
+	const servingLeft2 = await fs.access(path.join(reviewsDir, `${id2}.serving.json`)).then(() => true, () => false);
+	check("a review process stopped with SIGTERM removes its serving record, and the review stays pending",
+		pidGone(serving2.pid) && !servingLeft2 && JSON.parse(await fs.readFile(path.join(reviewsDir, `${id2}.json`), "utf8")).status === "pending",
+		j({ exited: pidGone(serving2.pid), servingLeft2 }));
+
+	cli = await reviewCli();
+	const listed = cli.stdout.split("\n");
+	check(
+		"notor-mcp review with no id lists the pending review on stdout, page not open, with the commands",
+		cli.code === 0 && listed[0] === `1 pending review for the vault "${vault}":` &&
+			new RegExp(`^- ${id2}: submitted \\S+ \\(just now\\), page not open, 1 note$`).test(listed[1]) && listed[2] === `    ${S}/Reject.md` &&
+			/^To open one: +\S+ \S+ review <id> --config /.test(listed[4]) && /^To discard one without opening: \S+ \S+ review --discard <id> --config /.test(listed[5]) &&
+			cli.stderr === "",
+		scrub(j(listed.slice(0, 3))),
+	);
+	cli = await reviewCli("--discard", id2);
+	const saved2 = JSON.parse(await fs.readFile(path.join(reviewsDir, `${id2}.json`), "utf8"));
+	check(
+		"notor-mcp review --discard discards it without opening a page, and says which note it frees",
+		cli.code === 0 && cli.stdout === `Discarded review ${id2} (1 note). Nothing was written, and its notes can be edited again:\n    ${S}/Reject.md\n` &&
+			saved2.status === "discarded" && saved2.discarded?.by === "command" && (await disk(`${S}/Reject.md`)) === keep,
+		`exit ${cli.code}; ${scrub(cli.stdout.trim())}`,
+	);
+	r = await call("get_review_result", { review_id: id2 });
+	check("get_review_result says it was discarded from the command line", /, from the command line\. Nothing in it was written\./.test(r.blocks[0]), j(r.blocks[0]));
+	cli = await reviewCli();
+	r = await call("list_staged", {});
+	check(
+		"afterwards neither notor-mcp review nor list_staged lists a pending review",
+		cli.stdout.trim() === `No pending reviews for the vault "${vault}".` && r.blocks[1] === "No submitted review is waiting for the user.",
+		j([cli.stdout.trim(), r.blocks[1]]),
+	);
+
+	// ── discard_staged ──────────────────────────────────────────────────────────
+	const fmBefore = await disk(`${S}/Fm.md`);
+	await call("update_frontmatter", { path: `${S}/Fm`, set: { status: "dropped" } });
+	await call("write_note", { path: `${S}/Never`, content: "never written\n" });
+	r = await call("list_staged", {});
+	const listedStaged = r.blocks[0];
+	r = await call("discard_staged", { paths: [`${S}/fm`] });
+	const one = r;
+	r = await call("discard_staged", {});
+	check(
+		"discard_staged drops one named note (in another case), then the rest, and nothing on disk changes",
+		listedStaged === `Staged in this session, NOT applied and not submitted: 2 notes\n- ${S}/Fm.md (1 staged edit)\n- ${S}/Never.md (new note, 1 staged edit)` &&
+			one.blocks[0].endsWith(`\n- ${S}/Fm.md`) && reminderCount(one) === 1 &&
+			r.blocks[0].endsWith(`\n- ${S}/Never.md (new note)`) && reminderCount(r) === 0 &&
+			(await disk(`${S}/Fm.md`)) === fmBefore && !(await exists(`${S}/Never.md`)) && (await changeLines()).length === changesBefore,
+		j([listedStaged, one.blocks[0], r.blocks[0]]),
+	);
+}
+
 async function writeChecks({ call }) {
 	let r;
 
@@ -757,8 +897,8 @@ try {
 
 	const tools = (await server.client.listTools()).tools.map((t) => t.name).sort();
 	check(
-		"the server lists its six read tools, three write tools, submit_for_review and get_review_result",
-		j(tools) === j(["get_backlinks", "get_outlinks", "get_review_result", "list_vault", "read_frontmatter", "read_note", "replace_in_note", "search_vault", "submit_for_review", "update_frontmatter", "write_note"]),
+		"the server lists its six read tools, three write tools and four staging and review tools",
+		j(tools) === j(["discard_staged", "get_backlinks", "get_outlinks", "get_review_result", "list_staged", "list_vault", "read_frontmatter", "read_note", "replace_in_note", "search_vault", "submit_for_review", "update_frontmatter", "write_note"]),
 		j(tools),
 	);
 
@@ -1039,6 +1179,7 @@ try {
 
 	await writeChecks(server);
 	await stagingChecks(server);
+	await discardChecks(server);
 
 	// ── Many calls in a row: the hang must be survived every time ────────────────
 	{

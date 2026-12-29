@@ -8,14 +8,18 @@
 // - a strict Content-Security-Policy with no `unsafe-inline`. CodeMirror's styles get a
 //   per-response nonce, passed to the page in `data-nonce`
 // - `Referrer-Policy: no-referrer`, `nosniff`, `no-store`
-// - the one POST (Confirm) must be JSON and, when the browser sends an `Origin`, come
-//   from the page's own origin
+// - the two POSTs (Confirm, Discard) must be JSON and, when the browser sends an
+//   `Origin`, come from the page's own origin
+// - both read the review file again first, and refuse unless it is still pending, so a
+//   review discarded from the command line can't be confirmed from a page loaded just
+//   before
 //
 // Routes, all under the token:
 //   GET  ""                the page
 //   GET  page.js, page.css, review-bundle.js
 //   GET  review.json       the notes, read from disk now, with a `loadId`
 //   POST confirm           {loadId, finals: string[]}: write, save the result, finish
+//   POST discard           {loadId}: mark the review discarded, write nothing, finish
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -24,7 +28,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BackendError } from "../backend/types.js";
 import { confirmNotes, loadNotes, originalOf, type ConfirmDeps, type LoadedNote } from "./confirm.js";
-import { saveReview, type NoteResult, type Review } from "./store.js";
+import { discardReview, readReview, saveReview, type NoteResult, type Review } from "./store.js";
 
 export const REVIEW_HOST = "127.0.0.1";
 
@@ -55,7 +59,7 @@ export interface RunningReview {
 	/** The page's URL, with the token. */
 	url: string;
 	port: number;
-	/** Resolves with the confirmed review, after the response to Confirm has been sent. */
+	/** Resolves with the confirmed or discarded review, after the response has been sent. */
 	done: Promise<Review>;
 	close(): Promise<void>;
 }
@@ -99,7 +103,8 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 	for (const [name, { file }] of Object.entries(ASSETS)) assets.set(name, await fs.readFile(path.join(assetsDir, file)));
 
 	const loads = new Map<string, LoadedNote[]>();
-	let confirming = false;
+	/** Confirm or Discard is running. */
+	let busy = false;
 	let finish: (r: Review) => void = () => {};
 	const done = new Promise<Review>((resolve) => { finish = resolve; });
 
@@ -135,9 +140,9 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 		}
 		const name = segments.slice(3).join("/");
 
-		if (name === "confirm") {
+		if (name === "confirm" || name === "discard") {
 			if (req.method !== "POST") throw new HttpError(405, "Use POST");
-			await confirm(req, res);
+			await (name === "confirm" ? confirm(req, res) : discard(req, res));
 			return;
 		}
 		if (req.method !== "GET") throw new HttpError(405, "Use GET");
@@ -168,32 +173,72 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 		return { id: review.id, createdAt: review.createdAt, loadId, notes };
 	}
 
-	async function confirm(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+	/** The checks both POSTs share. Returns the parsed body and the page load it names. */
+	async function postBody(req: http.IncomingMessage): Promise<{ body: Record<string, unknown>; loaded: LoadedNote[] }> {
 		if (!/^application\/json\b/.test(req.headers["content-type"] ?? "")) throw new HttpError(415, "Send JSON");
 		if (req.headers.origin !== undefined && req.headers.origin !== origin()) throw new HttpError(403, "Forbidden");
-		const body = await readBody(req, maxBody);
+		const text = await readBody(req, maxBody);
 		let parsed: unknown;
 		try {
-			parsed = JSON.parse(body);
+			parsed = JSON.parse(text);
 		} catch {
 			throw new HttpError(400, "Not valid JSON");
 		}
-		const { loadId, finals } = (parsed ?? {}) as { loadId?: unknown; finals?: unknown };
+		const body = (typeof parsed === "object" && parsed !== null ? parsed : {}) as Record<string, unknown>;
+		const loadId = body["loadId"];
 		const loaded = typeof loadId === "string" ? loads.get(loadId) : undefined;
 		if (!loaded) throw new HttpError(409, "This page is out of date. Reload it.");
+		return { body, loaded };
+	}
+
+	/**
+	 * Take the review for one Confirm or Discard: refuse unless it is still pending, in
+	 * this process and on disk. `busy` is set before the disk is read, so two requests
+	 * can't both get through. The caller clears it if it fails.
+	 */
+	async function claim(): Promise<void> {
+		if (review.status !== "pending") throw new HttpError(409, `This review is ${review.status} already.`);
+		if (busy) throw new HttpError(409, "Confirm or Discard is already running.");
+		busy = true;
+		try {
+			const onDisk = await readReview(reviewsDir, review.id);
+			if (onDisk === null) throw new HttpError(409, "This review's file is gone, so nothing was done.");
+			if (onDisk.status !== "pending") throw new HttpError(409, `This review was ${onDisk.status} elsewhere, so nothing was done.`);
+		} catch (e) {
+			busy = false;
+			throw e;
+		}
+	}
+
+	async function discard(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+		await postBody(req);
+		await claim();
+		let outcome: Awaited<ReturnType<typeof discardReview>>;
+		try {
+			outcome = await discardReview(reviewsDir, review.id, "page");
+		} finally {
+			busy = false;
+		}
+		if (outcome.status !== "discarded") throw new HttpError(409, "This review is no longer pending, so nothing was done.");
+		review = outcome.review;
+		await sendJson(res, 200, { discarded: review.discarded });
+		finish(review);
+	}
+
+	async function confirm(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+		const { body, loaded } = await postBody(req);
+		const finals = body["finals"];
 		if (!Array.isArray(finals) || finals.length !== loaded.length || !finals.every((f) => typeof f === "string")) {
 			throw new HttpError(400, `Expected "finals": one string per note (${loaded.length}).`);
 		}
-		if (review.status === "confirmed") throw new HttpError(409, "This review is confirmed already.");
-		if (confirming) throw new HttpError(409, "Confirm is already running.");
-		confirming = true;
+		await claim();
 
 		let results: NoteResult[];
 		try {
 			results = await confirmNotes(deps, review, loaded, finals as string[]);
 		} catch (e) {
 			// Nothing after the failing note was tried. Let the reviewer try again.
-			confirming = false;
+			busy = false;
 			throw e;
 		}
 		const confirmed: Review = { ...review, status: "confirmed", result: { confirmedAt: new Date().toISOString(), notes: results } };

@@ -39,8 +39,10 @@ export interface ReviewLauncher {
 	servingFile(id: string): string;
 	/** Start the review process for a saved review. */
 	launch(id: string): Promise<LaunchOutcome>;
-	/** The shell command that serves a review by hand. */
+	/** The shell command that serves a review by hand. `"<id>"` gives a template. */
 	command(id: string): string;
+	/** The shell command that discards a pending review without opening it. */
+	discardCommand(id: string): string;
 }
 
 type Spawn = (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
@@ -57,7 +59,16 @@ export interface ProcessLauncherOptions {
 	waitMs?: number;
 }
 
-const shellQuote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
+/** A placeholder for a review id in a command shown as a template. Left unquoted. */
+export const ID_PLACEHOLDER = "<id>";
+
+const shellQuote = (s: string) =>
+	s === ID_PLACEHOLDER || /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`;
+
+/** The command line, for a person to run, that runs `notor-mcp <args> --config <configPath>`. */
+export function reviewCommand(configPath: string, args: readonly string[], entry: string = ENTRY): string {
+	return [process.execPath, entry, ...args, "--config", configPath].map(shellQuote).join(" ");
+}
 
 export class ProcessReviewLauncher implements ReviewLauncher {
 	readonly dir: string;
@@ -89,7 +100,11 @@ export class ProcessReviewLauncher implements ReviewLauncher {
 	}
 
 	command(id: string): string {
-		return [process.execPath, ...this.args(id)].map(shellQuote).join(" ");
+		return reviewCommand(this.configPath, ["review", id], this.entry);
+	}
+
+	discardCommand(id: string): string {
+		return reviewCommand(this.configPath, ["review", "--discard", id], this.entry);
 	}
 
 	async launch(id: string): Promise<LaunchOutcome> {
@@ -140,5 +155,9 @@ export class RecordingReviewLauncher implements ReviewLauncher {
 
 	command(id: string): string {
 		return `notor-mcp review ${id}`;
+	}
+
+	discardCommand(id: string): string {
+		return `notor-mcp review --discard ${id}`;
 	}
 }

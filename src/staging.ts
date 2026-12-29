@@ -103,6 +103,20 @@ export class StagingArea {
 		return { status: "staged", overlay };
 	}
 
+	/**
+	 * Drop a note's overlay: the one at this exact path, or else the only one whose path
+	 * differs from it in case alone. Two such (possible on a case-sensitive volume) is
+	 * "ambiguous", and nothing is dropped.
+	 */
+	remove(path: string): Overlay | "ambiguous" | undefined {
+		const exact = this.overlays.get(path);
+		const found = exact ? [exact] : [...this.overlays.values()].filter((o) => fold(o.path) === fold(path));
+		if (found.length > 1) return "ambiguous";
+		const [overlay] = found;
+		if (overlay) this.overlays.delete(overlay.path);
+		return overlay;
+	}
+
 	/** Every overlay, in the order the notes were first staged. */
 	list(): Overlay[] {
 		return [...this.overlays.values()];

@@ -4,12 +4,13 @@
 // It reads the review file, so it works from any session and after a restart. A
 // confirmed review gives one line per note (status, and the reason for a `failed`
 // one), then the proposed-to-written diff of each `modified` note, then a hint per
-// status that occurs. A pending one says whether its page is open and gives the command
-// that opens it, and tells Claude not to poll.
+// status that occurs. A discarded one says when and how, and that nothing was written.
+// A pending one says whether its page is open and gives the command that opens it, and
+// tells Claude not to poll.
 //
 // The whole result stays under `REVIEW_RESULT_MAX_CHARS`. A diff that does not fit is
 // cut at a line, and the result says so and points at `read_note` for the note as
-// written. Reading a confirmed result ends this session's confirm notice for it.
+// written. Reading a confirmed or discarded result ends this session's notice for it.
 
 import { z } from "zod";
 import { REVIEW_RESULT_MAX_CHARS } from "../limits.js";
@@ -18,7 +19,7 @@ import { fail, fitLines, notice, ok, type ToolContext, type ToolResult } from ".
 
 export const name = "get_review_result";
 export const description =
-	"Get the result of a review submitted with submit_for_review: per note applied, modified (with the user's changes as a diff), rejected or failed (with the reason), or pending if the user has not confirmed it yet.";
+	"Get the result of a review submitted with submit_for_review: per note applied, modified (with the user's changes as a diff), rejected or failed (with the reason); or that the user discarded it; or pending if the user has not confirmed it yet.";
 
 export const inputSchema = {
 	review_id: z.string().describe("The review id that submit_for_review returned, e.g. r-7k2f."),
@@ -44,6 +45,10 @@ export async function run(ctx: ToolContext, args: Args): Promise<ToolResult> {
 		return fail(`Review ${id} is for the vault "${review.vault}", and this server serves "${ctx.reviews.vault}".`);
 	}
 	if (review.status === "pending") return pending(ctx, review);
+	if (review.status === "discarded") {
+		ctx.writes.submitted.forget(id);
+		return discarded(review);
+	}
 	if (review.result === null) return fail(`Review ${id} is marked ${review.status} but holds no result.`);
 	ctx.writes.submitted.forget(id);
 	return confirmed(review, review.result);
@@ -64,6 +69,16 @@ async function pending(ctx: ToolContext, review: Review): Promise<ToolResult> {
 			`To open it, the user runs: ${ctx.reviews.command(review.id)}`,
 			"Do not call get_review_result again until a notor-mcp response says the review is confirmed, or the user says it is done. Do not open or confirm the page yourself.",
 		]),
+	);
+}
+
+function discarded(review: Review): ToolResult {
+	const how = review.discarded?.by === "command" ? "from the command line" : "on the review page";
+	const list = review.notes.map((n) => `- ${n.path}${n.baseContent === null ? " (new note)" : ""}`);
+	return ok(
+		`Review ${review.id} was discarded by the user at ${review.discarded?.at ?? "an unknown time"}, ${how}. ` +
+			`Nothing in it was written. ${plural(review.notes.length, "note")}:\n${list.join("\n")}`,
+		notice(["discarded: the user dropped the whole review. Do not stage these edits again unless the user asks."]),
 	);
 }
 

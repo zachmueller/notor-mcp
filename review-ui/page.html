@@ -9,13 +9,15 @@
 	<header>
 		<h1 id="title">notor-mcp review</h1>
 		<span id="status" role="status"></span>
+		<button id="discard" disabled>Discard review</button>
 		<button id="confirm" disabled>Confirm</button>
 	</header>
 	<main>
 		<p class="help">
 			Each highlighted chunk is a proposed change. <b>Accept</b> keeps it, <b>Reject</b> puts the original back, and
 			you can edit the text directly. Changes on neighbouring lines share one chunk. <b>Confirm</b> writes every note
-			exactly as shown: a chunk you did not decide is kept as proposed.
+			exactly as shown: a chunk you did not decide is kept as proposed. <b>Discard review</b> drops the whole review
+			without writing anything, and frees its notes for new edits.
 		</p>
 		<div id="notes"></div>
 		<section id="result" hidden></section>

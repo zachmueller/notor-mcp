@@ -120,6 +120,23 @@ describe("get_review_result", () => {
 		expect(r.blocks.at(-1)).toContain("The diff for notes/A.md is not shown");
 	});
 
+	it("says a discarded review was discarded, when and how, and that nothing was written", async () => {
+		const { ctx, submit, get, reviews } = await setup();
+		const review = await submit();
+		ctx.writes.submitted.add(review.id);
+		await saveReview(reviews.dir, { ...review, status: "discarded", discarded: { at: "2026-12-30T11:00:00.000Z", by: "command" } });
+		const r = await get(review.id);
+		expect(r).toEqual({
+			blocks: [
+				`Review ${review.id} was discarded by the user at 2026-12-30T11:00:00.000Z, from the command line. Nothing in it was written. 2 notes:\n- notes/A.md\n- notes/New.md (new note)`,
+				"[notor-mcp] discarded: the user dropped the whole review. Do not stage these edits again unless the user asks.",
+			],
+		});
+		expect(ctx.writes.submitted.size).toBe(0);
+		await saveReview(reviews.dir, { ...review, status: "discarded", discarded: { at: "2026-12-30T11:00:00.000Z", by: "page" } });
+		expect((await get(review.id)).blocks[0]).toContain(", on the review page. Nothing in it was written.");
+	});
+
 	it("says a pending review is pending, that its page is not open, how to open it, and not to poll", async () => {
 		const { submit, get } = await setup();
 		const review = await submit();

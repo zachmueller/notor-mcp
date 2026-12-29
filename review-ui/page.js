@@ -3,7 +3,8 @@
 // spikes/06-codemirror-merge/page.js.
 //
 // It loads the notes from `review.json`, shows one merge view per note, and at Confirm
-// posts each editor's text. Text from the vault only ever goes into the editors and
+// posts each editor's text. Discard takes two clicks (the first one arms it for a few
+// seconds) and posts only the page load's id. Text from the vault only ever goes into the editors and
 // into `textContent`, never into HTML.
 
 /* global NotorReview */
@@ -11,6 +12,7 @@
 const nonce = document.body.dataset.nonce;
 const container = document.getElementById("notes");
 const confirmBtn = document.getElementById("confirm");
+const discardBtn = document.getElementById("discard");
 const statusEl = document.getElementById("status");
 const resultEl = document.getElementById("result");
 
@@ -71,7 +73,18 @@ function render(data) {
 		return { note, api, badge, rejectBtn };
 	});
 	confirmBtn.disabled = false;
+	discardBtn.disabled = false;
 	refresh();
+}
+
+/** After Confirm or Discard: nothing on the page can change any more. */
+function finishPage() {
+	done = true;
+	for (const r of reviews) { r.api.freeze(); r.rejectBtn.disabled = true; }
+	confirmBtn.disabled = true;
+	discardBtn.disabled = true;
+	disarm();
+	statusEl.textContent = "";
 }
 
 function showResult(body) {
@@ -89,8 +102,52 @@ function showResult(body) {
 	resultEl.scrollIntoView();
 }
 
-confirmBtn.addEventListener("click", async () => {
+const DISCARD_LABEL = "Discard review";
+let armedTimer = null;
+function disarm() {
+	clearTimeout(armedTimer);
+	armedTimer = null;
+	discardBtn.classList.remove("armed");
+	discardBtn.textContent = DISCARD_LABEL;
+}
+
+discardBtn.addEventListener("click", async () => {
+	if (armedTimer === null) {
+		discardBtn.classList.add("armed");
+		discardBtn.textContent = "Really discard? Nothing will be written";
+		armedTimer = setTimeout(disarm, 5000);
+		return;
+	}
+	disarm();
+	discardBtn.disabled = true;
 	confirmBtn.disabled = true;
+	statusEl.textContent = "Discarding…";
+	try {
+		const res = await fetch("discard", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ loadId }),
+		});
+		if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+		finishPage();
+		discardBtn.textContent = "Discarded";
+		resultEl.hidden = false;
+		resultEl.replaceChildren(
+			el("h2", { textContent: "Discarded. Nothing was written, and the notes are free for new edits. You can close this tab." }),
+		);
+		resultEl.scrollIntoView();
+	} catch (e) {
+		statusEl.textContent = "";
+		statusEl.append(el("span", { className: "error", textContent: `Discard failed: ${e.message}` }));
+		discardBtn.disabled = false;
+		confirmBtn.disabled = false;
+	}
+});
+
+confirmBtn.addEventListener("click", async () => {
+	disarm();
+	confirmBtn.disabled = true;
+	discardBtn.disabled = true;
 	statusEl.textContent = "Writing…";
 	try {
 		const res = await fetch("confirm", {
@@ -100,15 +157,14 @@ confirmBtn.addEventListener("click", async () => {
 		});
 		if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
 		const body = await res.json();
-		done = true;
-		for (const r of reviews) { r.api.freeze(); r.rejectBtn.disabled = true; }
+		finishPage();
 		confirmBtn.textContent = "Confirmed";
-		statusEl.textContent = "";
 		showResult(body);
 	} catch (e) {
 		statusEl.textContent = "";
 		statusEl.append(el("span", { className: "error", textContent: `Confirm failed: ${e.message}` }));
 		confirmBtn.disabled = false;
+		discardBtn.disabled = false;
 	}
 });
 

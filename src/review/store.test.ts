@@ -3,8 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-	claimServing, createReview, newReviewId, readReview, readServing, releaseServing, reviewFile, ReviewFileError,
-	saveReview, servingFile, type Review,
+	claimServing, createReview, discardReview, listReviews, newReviewId, readReview, readServing, releaseServing, reviewFile,
+	ReviewFileError, saveReview, servingFile, type Review,
 } from "./store.js";
 
 const dirs: string[] = [];
@@ -112,5 +112,54 @@ describe("the serving record", () => {
 		await fs.writeFile(servingFile(dir, "r-abcd"), JSON.stringify({ pid: 999_999_999, url: "old", startedAt: "then" }));
 		expect(await claimServing(dir, "r-abcd", { pid: process.pid, url: "new", startedAt: "now" })).toBe(true);
 		expect((await readServing(dir, "r-abcd"))?.url).toBe("new");
+	});
+});
+
+describe("discarding a review", () => {
+	it("marks a pending review discarded, with when and how, and keeps its notes", async () => {
+		const dir = await tempDir();
+		const review = await createReview(dir, draft);
+		const outcome = await discardReview(dir, review.id, "command", new Date("2026-12-30T10:00:00Z"));
+		expect(outcome.status).toBe("discarded");
+		expect(await readReview(dir, review.id)).toEqual({
+			...review, status: "discarded", discarded: { at: "2026-12-30T10:00:00.000Z", by: "command" },
+		});
+	});
+
+	it("does nothing to a review that is missing or not pending", async () => {
+		const dir = await tempDir();
+		expect(await discardReview(dir, "r-none", "page")).toEqual({ status: "missing" });
+		const review = await createReview(dir, draft);
+		await discardReview(dir, review.id, "page");
+		const again = await discardReview(dir, review.id, "command");
+		expect(again.status).toBe("not-pending");
+		expect((await readReview(dir, review.id))?.discarded?.by).toBe("page");
+	});
+
+	it("refuses a discarded file that does not say when or how", async () => {
+		const dir = await tempDir();
+		const review = await createReview(dir, draft);
+		await saveReview(dir, { ...review, status: "discarded" });
+		await expect(readReview(dir, review.id)).rejects.toThrow(/discarded, but does not say when or how/);
+	});
+});
+
+describe("listing reviews", () => {
+	it("lists every review oldest first, and names the files it cannot read", async () => {
+		const dir = await tempDir();
+		const late = await createReview(dir, { ...draft, createdAt: "2026-12-30T10:00:00.000Z" });
+		const early = await createReview(dir, { ...draft, createdAt: "2026-12-29T10:00:00.000Z" });
+		const broken = await createReview(dir, draft);
+		await fs.writeFile(reviewFile(dir, broken.id), "{");
+		await claimServing(dir, late.id, { pid: process.pid, url: "u", startedAt: "s" });
+		await fs.writeFile(path.join(dir, "notes.txt"), "not a review");
+		const { reviews, unreadable } = await listReviews(dir);
+		expect(reviews.map((r) => r.id)).toEqual([early.id, late.id]);
+		expect(unreadable.map((u) => u.id)).toEqual([broken.id]);
+		expect(unreadable[0]?.error).toMatch(/not valid JSON/);
+	});
+
+	it("finds none in a folder that does not exist", async () => {
+		expect(await listReviews(path.join(await tempDir(), "nope"))).toEqual({ reviews: [], unreadable: [] });
 	});
 });
