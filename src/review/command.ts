@@ -6,8 +6,9 @@
 // started detached; what matters ends up in the review file.
 //
 // Step 5 exits on Confirm. Closing the tab without confirming leaves the process
-// running until `MAX_SERVE_MS` (as built in step 5, to confirm; the heartbeat exit is
-// step 6). The review stays pending either way, and the same command opens it again.
+// running until `MAX_SERVE_MS` after it started (one hour, decided 2026-12-30; the
+// heartbeat exit is step 6). The review stays pending either way, and the same command
+// opens it again.
 
 import { spawn } from "node:child_process";
 import { ObsidianCliBackend } from "../backend/obsidian-cli.js";
@@ -18,8 +19,8 @@ import type { Logger } from "../log.js";
 import { startReviewServer } from "./server.js";
 import { claimServing, readReview, readServing, releaseServing, REVIEW_ID } from "./store.js";
 
-/** The longest a review process serves a page, if nobody confirms it. */
-export const MAX_SERVE_MS = 12 * 60 * 60 * 1000;
+/** The longest a review process serves a page, counted from its start, if nobody confirms it. */
+export const MAX_SERVE_MS = 60 * 60 * 1000;
 
 const USAGE = "usage: notor-mcp review <id> [--config <path>]   (ids look like r-7k2f)";
 
