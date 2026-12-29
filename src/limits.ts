@@ -55,3 +55,9 @@ export const BACKLINKS_MAX_LIMIT = 500;
  * equally.
  */
 export const OUTLINKS_MAX = 200;
+
+/**
+ * `get_review_result`: the whole result, with the diffs of modified notes, stays under
+ * this many characters. A diff that does not fit is cut at a line.
+ */
+export const REVIEW_RESULT_MAX_CHARS = 24_000;

@@ -321,8 +321,13 @@ describe("submit_for_review", () => {
 		expect(r.blocks[0]).toContain("\n- notes/Plain.md\n- notes/New.md (new note)");
 		expect(r.blocks[1]).toMatch(/The review page is open in the user's browser\..*do not try to open or confirm it yourself/);
 		expect(r.blocks.join("")).not.toMatch(/http:/);
+		expect(r.blocks[1]).toContain(
+			`When the user confirms the review, a later notor-mcp response says so: then call get_review_result with review_id ${id}. Do not poll it in the meantime.`,
+		);
+		expect(r.blocks.join("")).not.toMatch(/ask the user how it went/);
 		expect(reviews.launched).toEqual([id]);
 		expect(ctx.writes.staging.size).toBe(0);
+		expect(ctx.writes.submitted.size).toBe(1);
 
 		const review = await readReview(reviews.dir, id as string);
 		expect(review).toMatchObject({
@@ -351,7 +356,9 @@ describe("submit_for_review", () => {
 		expect(r.isError).toBeUndefined();
 		expect(r.blocks[1]).toMatch(/The review is saved, but its page did not start: the review process ended \(exit code 1\)/);
 		expect(r.blocks[1]).toMatch(/Ask the user to open it by running: notor-mcp review r-[0-9a-z]{4}/);
+		expect(r.blocks[1]).toMatch(/then call get_review_result with review_id r-[0-9a-z]{4}/);
 		expect(ctx.writes.staging.size).toBe(0);
+		expect(ctx.writes.submitted.size).toBe(1);
 	});
 
 	it("keeps everything staged when the review cannot be saved", async () => {
@@ -365,6 +372,7 @@ describe("submit_for_review", () => {
 		expect(r.isError).toBe(true);
 		expect(text(r)).toMatch(/^Nothing was submitted: the review could not be saved .* The edits are still staged, NOT applied\./);
 		expect(staged(ctx, "notes/New.md")).toBe("x");
+		expect(ctx.writes.submitted.size).toBe(0);
 	});
 
 	it("says where the page is when no browser is opened", async () => {

@@ -1,0 +1,122 @@
+// get_review_result: what the user did with a submitted review (design note, "Review
+// result returned to Claude is per note" and "Review is non-blocking").
+//
+// It reads the review file, so it works from any session and after a restart. A
+// confirmed review gives one line per note (status, and the reason for a `failed`
+// one), then the proposed-to-written diff of each `modified` note, then a hint per
+// status that occurs. A pending one says whether its page is open and gives the command
+// that opens it, and tells Claude not to poll.
+//
+// The whole result stays under `REVIEW_RESULT_MAX_CHARS`. A diff that does not fit is
+// cut at a line, and the result says so and points at `read_note` for the note as
+// written. Reading a confirmed result ends this session's confirm notice for it.
+
+import { z } from "zod";
+import { REVIEW_RESULT_MAX_CHARS } from "../limits.js";
+import { readReview, readServing, REVIEW_ID, ReviewFileError, type NoteResult, type Review, type ReviewResult } from "../review/store.js";
+import { fail, fitLines, notice, ok, type ToolContext, type ToolResult } from "./context.js";
+
+export const name = "get_review_result";
+export const description =
+	"Get the result of a review submitted with submit_for_review: per note applied, modified (with the user's changes as a diff), rejected or failed (with the reason), or pending if the user has not confirmed it yet.";
+
+export const inputSchema = {
+	review_id: z.string().describe("The review id that submit_for_review returned, e.g. r-7k2f."),
+};
+
+interface Args {
+	review_id: string;
+}
+
+export async function run(ctx: ToolContext, args: Args): Promise<ToolResult> {
+	const id = args.review_id.trim();
+	if (!REVIEW_ID.test(id)) return fail(`"${args.review_id}" is not a review id. Review ids look like r-7k2f.`);
+
+	let review: Review | null;
+	try {
+		review = await readReview(ctx.reviews.dir, id);
+	} catch (e) {
+		if (e instanceof ReviewFileError) return fail(`Review ${id} could not be read: ${e.message}`);
+		throw e;
+	}
+	if (review === null) return fail(`There is no review ${id} in ${ctx.reviews.dir}.`);
+	if (review.vault !== ctx.reviews.vault) {
+		return fail(`Review ${id} is for the vault "${review.vault}", and this server serves "${ctx.reviews.vault}".`);
+	}
+	if (review.status === "pending") return pending(ctx, review);
+	if (review.result === null) return fail(`Review ${id} is marked ${review.status} but holds no result.`);
+	ctx.writes.submitted.forget(id);
+	return confirmed(review, review.result);
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+async function pending(ctx: ToolContext, review: Review): Promise<ToolResult> {
+	const list = review.notes.map((n) => `- ${n.path}${n.baseContent === null ? " (new note)" : ""}`);
+	const serving = await readServing(ctx.reviews.dir, review.id);
+	return ok(
+		`Review ${review.id} is pending: the user has not confirmed it yet, and nothing in it has been written. ` +
+			`Submitted ${review.createdAt}, ${plural(review.notes.length, "note")}:\n${list.join("\n")}`,
+		notice([
+			serving
+				? `Its page is open in the user's browser (review process ${serving.pid}).`
+				: "Its page is not open. The review stays pending until the user opens and confirms it.",
+			`To open it, the user runs: ${ctx.reviews.command(review.id)}`,
+			"Do not call get_review_result again until a notor-mcp response says the review is confirmed, or the user says it is done. Do not open or confirm the page yourself.",
+		]),
+	);
+}
+
+function noteLine(n: NoteResult): string {
+	const warning = n.warning ? ` (${n.warning})` : "";
+	switch (n.status) {
+		case "applied":
+			return `- ${n.path}: applied as proposed${warning}`;
+		case "modified":
+			return `- ${n.path}: modified by the user (diff below)${warning}`;
+		case "rejected":
+			return `- ${n.path}: rejected, nothing written`;
+		case "failed":
+			return `- ${n.path}: failed, nothing written: ${n.reason ?? "no reason recorded"}`;
+	}
+}
+
+const HINTS: Record<NoteResult["status"], string> = {
+	applied: "applied: written exactly as proposed.",
+	modified: "modified: the diff shows what the user changed in the proposed text before it was written. Keep the user's version; do not put the proposed text back.",
+	rejected: "rejected: the user did not want the change. Do not propose it again unless the user asks.",
+	failed: "failed: nothing was written for that note. Read it again with read_note, and ask the user whether to stage the edits again.",
+};
+
+function confirmed(review: Review, result: ReviewResult): ToolResult {
+	const results = result.notes;
+	const head =
+		`Review ${review.id} was confirmed by the user at ${result.confirmedAt}. ` +
+		`${plural(results.length, "note")}:\n${results.map(noteLine).join("\n")}`;
+	const statuses = (["applied", "modified", "rejected", "failed"] as const).filter((s) => results.some((n) => n.status === s));
+	const hints = statuses.map((s) => HINTS[s]);
+
+	// Diffs share what is left of the budget, in order. A cut is reported in the notice.
+	const diffs: string[] = [];
+	const cuts: string[] = [];
+	let budget = REVIEW_RESULT_MAX_CHARS - head.length - hints.join("\n").length - 600;
+	for (const n of results) {
+		if (n.status !== "modified" || n.diff === undefined) continue;
+		const title = `Diff for ${n.path}, from the proposed text to what was written:\n`;
+		const lines = n.diff.replace(/\n$/, "").split("\n");
+		const room = budget - title.length;
+		// `fitLines` always takes the first line, so check that it fits on its own.
+		const fit = room > 200 && (lines[0] ?? "").length <= room ? fitLines(lines, room) : 0;
+		if (fit === 0) {
+			cuts.push(`The diff for ${n.path} is not shown (the result would be too long). read_note shows the note as written.`);
+			continue;
+		}
+		const block = `${title}${lines.slice(0, fit).join("\n")}`;
+		diffs.push(block);
+		budget -= block.length;
+		if (fit < lines.length) {
+			cuts.push(`The diff for ${n.path} was cut after ${fit} of ${lines.length} lines. read_note shows the note as written.`);
+		}
+	}
+	return ok(head, ...diffs, notice([...cuts, ...hints]));
+}

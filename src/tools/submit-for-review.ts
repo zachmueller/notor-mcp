@@ -19,6 +19,9 @@ export const description =
 
 export const inputSchema = {};
 
+const afterConfirm = (id: string) =>
+	`When the user confirms the review, a later notor-mcp response says so: then call get_review_result with review_id ${id}. Do not poll it in the meantime.`;
+
 export async function run(ctx: ToolContext): Promise<ToolResult> {
 	const staging = ctx.writes.staging;
 	if (staging.size === 0) {
@@ -54,6 +57,7 @@ export async function run(ctx: ToolContext): Promise<ToolResult> {
 		);
 	}
 
+	ctx.writes.submitted.add(review.id);
 	const list = batch.map((o) => `- ${o.path}${o.baseContent === null ? " (new note)" : ""}`);
 	const head =
 		`Submitted for review as ${review.id}: ${batch.length} note${batch.length === 1 ? "" : "s"}. NOT applied yet: ` +
@@ -68,6 +72,7 @@ export async function run(ctx: ToolContext): Promise<ToolResult> {
 				`The review is saved, but its page did not start: ${launched.error}.`,
 				`Ask the user to open it by running: ${ctx.reviews.command(review.id)}`,
 				"Nothing is staged any more: edits made from now on go into a new batch.",
+				afterConfirm(review.id),
 			]),
 		);
 	}
@@ -77,7 +82,8 @@ export async function run(ctx: ToolContext): Promise<ToolResult> {
 			ctx.reviews.opensBrowser
 				? "The review page is open in the user's browser. Tell the user that the review is waiting for them; do not try to open or confirm it yourself."
 				: `The review page is served, but no browser was opened (review.openBrowser is false in the config): its address is in ${ctx.reviews.servingFile(review.id)}. Tell the user; do not open or confirm it yourself.`,
-			"Nothing is staged any more: edits made from now on go into a new batch. The result of the review is not reported back to this session yet: ask the user how it went.",
+			"Nothing is staged any more: edits made from now on go into a new batch.",
+			afterConfirm(review.id),
 		]),
 	);
 }

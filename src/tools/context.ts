@@ -6,6 +6,7 @@ import type { CheckOptions, GateDecision, PathGate } from "../gate.js";
 import { canonicalise } from "../paths.js";
 import type { Logger } from "../log.js";
 import type { ReviewLauncher } from "../review/launch.js";
+import { SubmittedReviews } from "../review/watch.js";
 import { StagingArea, type Overlay } from "../staging.js";
 import { ReadTracker } from "./read-tracker.js";
 
@@ -16,6 +17,8 @@ export interface WriteState {
 	reads: ReadTracker;
 	/** Gated writes that are staged and not yet submitted. */
 	staging: StagingArea;
+	/** The reviews this session submitted whose result it has not read yet. */
+	submitted: SubmittedReviews;
 	/** Wait for Obsidian's next autosave, after a write was refused for unsaved typing. */
 	waitForAutosave: () => Promise<void>;
 	/** Whether a missing `view.dirty` has been logged yet (once per session). */
@@ -32,7 +35,14 @@ export function newWriteState(
 	changeLog: ChangeLog,
 	waitForAutosave: () => Promise<void> = () => new Promise((resolve) => setTimeout(resolve, AUTOSAVE_WAIT_MS)),
 ): WriteState {
-	return { changeLog, reads: new ReadTracker(), staging: new StagingArea(), waitForAutosave, flagMissingLogged: false };
+	return {
+		changeLog,
+		reads: new ReadTracker(),
+		staging: new StagingArea(),
+		submitted: new SubmittedReviews(),
+		waitForAutosave,
+		flagMissingLogged: false,
+	};
 }
 
 export interface ToolContext {

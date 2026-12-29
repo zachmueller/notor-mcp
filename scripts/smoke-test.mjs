@@ -334,6 +334,9 @@ function httpRequest(url, { method = "GET", headers = {}, body } = {}) {
 	});
 }
 
+const CONFIRMED = /^\[notor-mcp\] reviews? (r-[0-9a-z]{4}).* confirmed — call get_review_result/;
+const confirmedNotice = (r) => r.blocks.find((b) => CONFIRMED.test(b));
+
 async function stagingChecks({ call }) {
 	let r;
 	const before = Object.fromEntries(await Promise.all(["Edit", "Fm", "Reject", "Stale"].map(async (n) => [n, await disk(`${S}/${n}.md`)])));
@@ -409,6 +412,17 @@ async function stagingChecks({ call }) {
 	let alive = true;
 	try { process.kill(serving.pid, 0); } catch { alive = false; }
 	check("a detached review process serves the page on 127.0.0.1 and has said where", alive && url.startsWith(`http://127.0.0.1:${port}/r/`), scrub(url.replace(/\/r\/[^/]+\//, "/r/<token>/")));
+
+	// ── get_review_result before Confirm ─────────────────────────────────────────
+	r = await call("get_review_result", { review_id: id });
+	check(
+		"get_review_result before Confirm says pending, that the page is open in the review process, how to open it, and not to poll; no URL",
+		!r.isError && r.blocks[0].startsWith(`Review ${id} is pending`) &&
+			r.text.includes(`Its page is open in the user's browser (review process ${serving.pid}).`) &&
+			r.text.includes(`To open it, the user runs: ${process.execPath} ${SERVER} review ${id} --config `) &&
+			/Do not call get_review_result again until/.test(r.text) && !/http:/.test(r.text) && !confirmedNotice(r),
+		`${r.ms} ms; ${scrub(r.blocks[1] ?? "")}`,
+	);
 
 	// ── The review server's guards, against the real process ────────────────────
 	const statuses = [
@@ -488,6 +502,44 @@ async function stagingChecks({ call }) {
 		j({ status: saved.status, exited, servingLeft }),
 	);
 	check("a modified note's result carries the diff from proposed to final", /-Second line, edited\.\n\+Second line\./.test(result.notes.find((n) => n.status === "modified")?.diff ?? ""), "");
+
+	// ── The confirm notice and get_review_result after Confirm ──────────────────
+	r = await call("list_vault", { path: S });
+	const n1 = confirmedNotice(r);
+	r = await call("read_note", { path: `${DIR}/Missing` });
+	const n2 = confirmedNotice(r);
+	check(
+		"after Confirm, the next responses carry the one-line notice, errors too",
+		n1 === `[notor-mcp] review ${id} confirmed — call get_review_result` && n2 === n1 && r.isError,
+		j([n1, n2]),
+	);
+	r = await call("get_review_result", { review_id: id });
+	const lines = r.blocks[0].split("\n");
+	check(
+		"get_review_result gives each note's status, the failed note's reason, the modified note's diff and the hints",
+		!r.isError && lines[0] === `Review ${id} was confirmed by the user at ${saved.result.confirmedAt}. 5 notes:` &&
+			lines.includes(`- ${S}/Edit.md: modified by the user (diff below)`) &&
+			lines.includes(`- ${S}/Reject.md: rejected, nothing written`) &&
+			lines.some((l) => l.startsWith(`- ${S}/Stale.md: failed, nothing written: The note changed on disk`)) &&
+			r.blocks[1].startsWith(`Diff for ${S}/Edit.md, from the proposed text to what was written:`) &&
+			/-Second line, edited\.\n\+Second line\./.test(r.blocks[1]) &&
+			/\[notor-mcp\] failed: nothing was written for that note/.test(r.blocks.at(-1)),
+		`${r.ms} ms; ${j(lines)}`,
+	);
+	r = await call("list_vault", { path: S });
+	check("...and the notice is gone once the result has been read", !confirmedNotice(r), j(r.blocks.slice(-1)));
+
+	const other = await startServer(baseConfig);
+	try {
+		r = await other.call("get_review_result", { review_id: id });
+		check(
+			"another session reads the same result by id, and gets no notice for a review it did not submit",
+			!r.isError && r.blocks[0].startsWith(`Review ${id} was confirmed by the user`) && !confirmedNotice(r),
+			`${r.ms} ms`,
+		);
+	} finally {
+		await other.close();
+	}
 
 	r = await call("submit_for_review", {});
 	check(
@@ -705,8 +757,8 @@ try {
 
 	const tools = (await server.client.listTools()).tools.map((t) => t.name).sort();
 	check(
-		"the server lists its six read tools, three write tools and submit_for_review",
-		j(tools) === j(["get_backlinks", "get_outlinks", "list_vault", "read_frontmatter", "read_note", "replace_in_note", "search_vault", "submit_for_review", "update_frontmatter", "write_note"]),
+		"the server lists its six read tools, three write tools, submit_for_review and get_review_result",
+		j(tools) === j(["get_backlinks", "get_outlinks", "get_review_result", "list_vault", "read_frontmatter", "read_note", "replace_in_note", "search_vault", "submit_for_review", "update_frontmatter", "write_note"]),
 		j(tools),
 	);
 

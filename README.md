@@ -7,9 +7,9 @@ review step for anything outside the folders you trust it with.
 > **Status:** early development. The read tools work (`read_note`, `search_vault`,
 > `list_vault`, `read_frontmatter`, `get_backlinks`, `get_outlinks`), and so do the
 > write tools (`write_note`, `replace_in_note`, `update_frontmatter`). Writes outside
-> approved paths are staged, and `submit_for_review` opens a bare-bones review page.
-> Not built yet: reporting a review's result back to Claude, rebasing a note that
-> changed on disk, reopening or discarding reviews, and `move_note`.
+> approved paths are staged, `submit_for_review` opens a bare-bones review page, and
+> `get_review_result` reports what the user confirmed. Not built yet: rebasing a note
+> that changed on disk, listing and discarding reviews, and `move_note`.
 
 ## Idea
 

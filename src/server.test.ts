@@ -10,6 +10,7 @@ import { PathGate } from "./gate.js";
 import { parsePrefix } from "./paths.js";
 import { MemoryChangeLog } from "./change-log.js";
 import { RecordingReviewLauncher } from "./review/launch.js";
+import { readReview, saveReview } from "./review/store.js";
 import { createServer, serverInstructions } from "./server.js";
 import { newWriteState } from "./tools/context.js";
 
@@ -50,7 +51,7 @@ async function connect() {
 }
 
 describe("the MCP server", () => {
-	it("offers the six read tools, the three write tools and submit_for_review, with Notor's names and descriptions", async () => {
+	it("offers the six read tools, the three write tools, submit_for_review and get_review_result, with Notor's names and descriptions", async () => {
 		const { client } = await connect();
 		const { tools } = await client.listTools();
 		expect(Object.fromEntries(tools.map((t) => [t.name, t.description]))).toEqual({
@@ -67,6 +68,8 @@ describe("the MCP server", () => {
 			update_frontmatter: "Add, modify, or remove specific frontmatter properties.",
 			submit_for_review:
 				"Submit every note with staged edits (NOT yet applied) to the user as one batch for review in the browser. Returns a review id at once; nothing is written until the user confirms.",
+			get_review_result:
+				"Get the result of a review submitted with submit_for_review: per note applied, modified (with the user's changes as a diff), rejected or failed (with the reason), or pending if the user has not confirmed it yet.",
 		});
 	});
 
@@ -93,6 +96,7 @@ describe("the MCP server", () => {
 			replace_in_note: { all: ["changes", "path"], required: ["path", "changes"] },
 			update_frontmatter: { all: ["path", "remove", "set"], required: ["path"] },
 			submit_for_review: { all: [], required: [] },
+			get_review_result: { all: ["review_id"], required: ["review_id"] },
 		});
 	});
 
@@ -113,6 +117,8 @@ describe("the MCP server", () => {
 		expect(instructions).toMatch(/STAGED: they are NOT applied/);
 		expect(instructions).toContain("call submit_for_review");
 		expect(instructions).toMatch(/Never write to the vault with Bash/);
+		expect(instructions).toMatch(/a later notor-mcp response says so\. Then call get_review_result once with its id/);
+		expect(instructions).toContain("Don't poll it");
 	});
 
 	it("applies a write over the protocol, and stages one outside autoApprovePaths", async () => {
@@ -149,6 +155,52 @@ describe("the MCP server", () => {
 		expect(submitted.blocks.some((b) => reminder.test(b))).toBe(false);
 		expect(reviews.launched).toHaveLength(1);
 		expect((await call("list_vault", {})).blocks.some((b) => reminder.test(b))).toBe(false);
+	});
+
+	it("says on every response that a submitted review is confirmed, until get_review_result reads it", async () => {
+		const { call, reviews } = await connect();
+		const confirmedLine = /^\[notor-mcp\] review (r-[0-9a-z]{4}) confirmed — call get_review_result$/;
+		await call("write_note", { path: "notes/One", content: "1" });
+		const submitted = await call("submit_for_review", {});
+		const id = /as (r-[0-9a-z]{4})/.exec(submitted.blocks[0] ?? "")?.[1] ?? "";
+		expect((await call("list_vault", {})).blocks.some((b) => confirmedLine.test(b))).toBe(false);
+
+		const review = await readReview(reviews.dir, id);
+		await saveReview(reviews.dir, {
+			...review!,
+			status: "confirmed",
+			result: { confirmedAt: "2026-12-30T10:00:00.000Z", notes: [{ path: "notes/One.md", status: "applied" }] },
+		});
+		// Every response, errors too, and before the staged reminder.
+		await call("write_note", { path: "notes/Two", content: "2" });
+		const error = await call("read_note", { path: "ai/Nope" });
+		expect(error.isError).toBe(true);
+		expect(error.blocks.slice(-2)).toEqual([
+			`[notor-mcp] review ${id} confirmed — call get_review_result`,
+			"[notor-mcp] 1 note staged, not submitted: NOT applied until the user confirms them. Call submit_for_review when the batch is ready.",
+		]);
+		expect((await call("list_vault", {})).blocks.at(-2)).toMatch(confirmedLine);
+
+		const result = await call("get_review_result", { review_id: id });
+		expect(result.blocks[0]).toMatch(new RegExp(`^Review ${id} was confirmed`));
+		expect(result.blocks.some((b) => confirmedLine.test(b))).toBe(false);
+		expect((await call("list_vault", {})).blocks.some((b) => confirmedLine.test(b))).toBe(false);
+	});
+
+	it("names several confirmed reviews in one line", async () => {
+		const { call, reviews } = await connect();
+		const ids: string[] = [];
+		for (const n of ["One", "Two"]) {
+			await call("write_note", { path: `notes/${n}`, content: n });
+			ids.push(/as (r-[0-9a-z]{4})/.exec((await call("submit_for_review", {})).blocks[0] ?? "")?.[1] ?? "");
+		}
+		for (const id of ids) {
+			const review = await readReview(reviews.dir, id);
+			await saveReview(reviews.dir, { ...review!, status: "confirmed", result: { confirmedAt: "2026-12-30T10:00:00.000Z", notes: [] } });
+		}
+		expect((await call("list_vault", {})).blocks.at(-1)).toBe(
+			`[notor-mcp] reviews ${ids[0]}, ${ids[1]} confirmed — call get_review_result for each`,
+		);
 	});
 
 	it("answers each tool", async () => {

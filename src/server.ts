@@ -1,16 +1,20 @@
-// The MCP server: the read tools, the write tools and submit_for_review, registered on
-// an `McpServer`, with the staging contract in the server's `instructions`.
+// The MCP server: the read tools, the write tools, submit_for_review and
+// get_review_result, registered on an `McpServer`, with the staging contract in the
+// server's `instructions`.
 //
 // The write tools apply under `autoApprovePaths` and stage everywhere else. While
 // anything is staged, every response ends with a reminder block, so that a staged edit
-// is never mistaken for a done one.
+// is never mistaken for a done one. Once a review this session submitted is confirmed,
+// every response carries a notice before that reminder, until its result is read.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ZodRawShape } from "zod";
+import { confirmedNotice } from "./review/watch.js";
 import { stagedReminder } from "./staging.js";
 import { notice, runTool, type ToolContext, type ToolResult } from "./tools/context.js";
 import * as getBacklinks from "./tools/get-backlinks.js";
 import * as getOutlinks from "./tools/get-outlinks.js";
+import * as getReviewResult from "./tools/get-review-result.js";
 import * as listVault from "./tools/list-vault.js";
 import * as readFrontmatter from "./tools/read-frontmatter.js";
 import * as readNote from "./tools/read-note.js";
@@ -41,6 +45,7 @@ export function serverInstructions(autoApprovePaths: readonly string[]): string 
 		"notor-mcp is the only way to change notes in the user's Obsidian vault.",
 		`- Writes (write_note, replace_in_note, update_frontmatter) under ${approved} apply at once. Writes to any other note are STAGED: they are NOT applied, nothing is written to the vault, and the result says "NOT applied". A staged edit is not done until the user confirms it.`,
 		"- When the staged edits are ready, call submit_for_review. The user then reviews them in the browser and decides what is written. Staged edits that are not submitted are lost when the MCP restarts.",
+		"- Once the user confirms a review, a later notor-mcp response says so. Then call get_review_result once with its id, to see per note what was applied, modified, rejected or failed. Don't poll it before that.",
 		"- read_note returns a note with staged edits as the edits leave it, with a separate warning; raw=true returns the file on disk.",
 		"- Never write to the vault with Bash (sed -i, cat >, cp, mv, rm) or any other tool, and never open or confirm a review page yourself.",
 	].join("\n");
@@ -63,9 +68,24 @@ export function createServer(ctx: ToolContext, options: ServerOptions = {}): Mcp
 		options.instructions === undefined ? {} : { instructions: options.instructions },
 	);
 
-	const withReminder = (result: ToolResult): ToolResult => {
+	// After the tool has run, so that a get_review_result call has already ended the
+	// notice for the review it read.
+	const withReminders = async (result: ToolResult): Promise<ToolResult> => {
+		const extra: string[] = [];
+		const confirmed = await confirmedReviews();
+		if (confirmed.length > 0) extra.push(notice([confirmedNotice(confirmed)]));
 		const staged = ctx.writes.staging.size;
-		return staged === 0 ? result : { ...result, blocks: [...result.blocks, notice([stagedReminder(staged)])] };
+		if (staged > 0) extra.push(notice([stagedReminder(staged)]));
+		return extra.length === 0 ? result : { ...result, blocks: [...result.blocks, ...extra] };
+	};
+	const confirmedReviews = async (): Promise<string[]> => {
+		if (ctx.writes.submitted.size === 0) return [];
+		try {
+			return await ctx.writes.submitted.confirmed(ctx.reviews.dir);
+		} catch (e) {
+			ctx.log(`could not check the submitted reviews: ${(e as Error).message}`);
+			return [];
+		}
 	};
 
 	// The SDK validates the arguments against `inputSchema` before the handler runs,
@@ -74,7 +94,7 @@ export function createServer(ctx: ToolContext, options: ServerOptions = {}): Mcp
 		server.registerTool(
 			tool.name,
 			{ description: tool.description, inputSchema: tool.inputSchema },
-			async (args: unknown) => toContent(withReminder(await runTool(ctx, tool.name, () => tool.run(ctx, args as Args)))),
+			async (args: unknown) => toContent(await withReminders(await runTool(ctx, tool.name, () => tool.run(ctx, args as Args)))),
 		);
 	};
 
@@ -88,5 +108,6 @@ export function createServer(ctx: ToolContext, options: ServerOptions = {}): Mcp
 	register(replaceInNote);
 	register(updateFrontmatter);
 	register(submitForReview);
+	register(getReviewResult);
 	return server;
 }
