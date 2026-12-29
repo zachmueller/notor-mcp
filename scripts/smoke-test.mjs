@@ -616,11 +616,13 @@ async function writeChecks({ call }) {
 	check("...and Obsidian reads the new properties", j(JSON.parse(r.text)) === j({ status: "draft", reviewed: true, related: ["[[Alpha]]"] }), r.text);
 
 	// ── outside the approved folder (staging itself is checked in stagingChecks) ─
-	r = await call("write_note", { path: `${DIR}/Beta`, content: "x" });
+	// Delta, because no other check reads it: the read checks above have read Beta, and
+	// an overwrite of a note read in this session is staged.
+	r = await call("write_note", { path: `${DIR}/sub-other/Delta`, content: "x" });
 	check(
 		"write_note over an unread note outside autoApprovePaths is refused, stages nothing and writes nothing",
 		r.isError && /has not been read in this session/.test(r.text) && !r.blocks.some((b) => /staged, not submitted/.test(b)) &&
-			(await disk(`${DIR}/Beta.md`)) === notes["Beta.md"],
+			(await disk(`${DIR}/sub-other/Delta.md`)) === notes["sub-other/Delta.md"],
 		r.text,
 	);
 
@@ -703,8 +705,8 @@ try {
 
 	const tools = (await server.client.listTools()).tools.map((t) => t.name).sort();
 	check(
-		"the server lists its six read tools and three write tools",
-		j(tools) === j(["get_backlinks", "get_outlinks", "list_vault", "read_frontmatter", "read_note", "replace_in_note", "search_vault", "update_frontmatter", "write_note"]),
+		"the server lists its six read tools, three write tools and submit_for_review",
+		j(tools) === j(["get_backlinks", "get_outlinks", "list_vault", "read_frontmatter", "read_note", "replace_in_note", "search_vault", "submit_for_review", "update_frontmatter", "write_note"]),
 		j(tools),
 	);
 
