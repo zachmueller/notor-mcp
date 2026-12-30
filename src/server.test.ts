@@ -51,7 +51,7 @@ async function connect() {
 }
 
 describe("the MCP server", () => {
-	it("offers the six read tools, the three write tools, move_note and the four staging and review tools, with Notor's names and descriptions", async () => {
+	it("offers the six read tools, get_note_context, the three write tools, move_note and the four staging and review tools, with Notor's names and descriptions", async () => {
 		const { client } = await connect();
 		const { tools } = await client.listTools();
 		expect(Object.fromEntries(tools.map((t) => [t.name, t.description]))).toEqual({
@@ -61,6 +61,8 @@ describe("the MCP server", () => {
 			read_frontmatter: "Read the parsed YAML frontmatter of a note as structured key-value data.",
 			get_backlinks: "Returns all notes in the vault that link TO the specified note.",
 			get_outlinks: "Returns all notes that the specified note links TO.",
+			get_note_context:
+				"Find the vault notes that the notor-mcp config maps to a code repository (repoNotes). Pass your working directory as cwd: a git worktree or a subfolder maps like the main checkout.",
 			write_note:
 				"Create a new note or overwrite an existing note's entire content. For very large content (roughly 1,000+ words), first write a skeleton with placeholder markers, then fill each section with follow-up replace_in_note edits.",
 			replace_in_note:
@@ -97,6 +99,7 @@ describe("the MCP server", () => {
 			read_frontmatter: { all: ["path"], required: ["path"] },
 			get_backlinks: { all: ["limit", "offset", "path"], required: ["path"] },
 			get_outlinks: { all: ["path"], required: ["path"] },
+			get_note_context: { all: ["cwd"], required: [] },
 			write_note: { all: ["content", "path"], required: ["path", "content"] },
 			replace_in_note: { all: ["changes", "path"], required: ["path", "changes"] },
 			update_frontmatter: { all: ["path", "remove", "set"], required: ["path"] },

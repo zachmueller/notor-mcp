@@ -1,4 +1,4 @@
-// The MCP server: the read tools, the write tools, move_note, list_staged, discard_staged,
+// The MCP server: the read tools, get_note_context, the write tools, move_note, list_staged, discard_staged,
 // submit_for_review and get_review_result, registered on an `McpServer`, with the
 // staging contract in the server's `instructions`.
 //
@@ -15,6 +15,7 @@ import { stagedReminder } from "./staging.js";
 import { notice, runTool, type ToolContext, type ToolResult } from "./tools/context.js";
 import * as discardStaged from "./tools/discard-staged.js";
 import * as getBacklinks from "./tools/get-backlinks.js";
+import * as getNoteContext from "./tools/get-note-context.js";
 import * as getOutlinks from "./tools/get-outlinks.js";
 import * as getReviewResult from "./tools/get-review-result.js";
 import * as listStaged from "./tools/list-staged.js";
@@ -109,6 +110,7 @@ export function createServer(ctx: ToolContext, options: ServerOptions = {}): Mcp
 	register(readFrontmatter);
 	register(getBacklinks);
 	register(getOutlinks);
+	register(getNoteContext);
 	register(writeNote);
 	register(replaceInNote);
 	register(updateFrontmatter);

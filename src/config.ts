@@ -7,7 +7,7 @@
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parsePrefix, type Prefix } from "./paths.js";
+import { canonicalise, parsePrefix, type Prefix } from "./paths.js";
 
 export const DEFAULT_OBSIDIAN_BIN = "/Applications/Obsidian.app/Contents/MacOS/obsidian-cli";
 export const DEFAULT_CONFIG_PATH = "~/.notor-mcp/config.json";
@@ -158,6 +158,12 @@ export function parseConfig(raw: unknown, source: string, home: string = os.home
 		if (!path.isAbsolute(repoPath)) fail(`"repoNotes": the key "${repo}" must be an absolute path.`);
 		if (!Array.isArray(notes) || notes.some((n) => typeof n !== "string" || n.trim() === "")) {
 			fail(`"repoNotes["${repo}"]" must be a list of vault paths.`);
+		}
+		// The gate's lexical checks, so a bad path fails at start rather than at the first
+		// get_note_context (decided 2026-12-30). Whether it exists is checked at call time.
+		for (const [i, n] of (notes as string[]).entries()) {
+			const lexical = canonicalise(n, "folder");
+			if (!lexical.ok) fail(`"repoNotes["${repo}"][${i}]": ${lexical.message}`);
 		}
 		repoNotes[path.normalize(repoPath)] = notes as string[];
 	}

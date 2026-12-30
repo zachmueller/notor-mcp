@@ -54,7 +54,7 @@ async function main(): Promise<void> {
 		log,
 	});
 	const server = createServer(
-		{ backend, gate, log, writes, reviews },
+		{ backend, gate, log, writes, reviews, repoNotes: config.repoNotes },
 		{ instructions: serverInstructions(config.autoApprovePaths.map((p) => p.display)) },
 	);
 

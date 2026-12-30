@@ -14,7 +14,8 @@ review step for anything outside the folders you trust it with.
 > under approved paths, and stages any other move for the same review, where each move
 > can be kept or rejected on its own; Obsidian rewrites the links to a moved note across
 > the vault. The page takes a comment per note and one for the whole review, and
-> `get_review_result` returns them.
+> `get_review_result` returns them. `get_note_context` finds the notes the config maps
+> to the repository Claude works in (`repoNotes`; a worktree maps like its checkout).
 
 ## Idea
 

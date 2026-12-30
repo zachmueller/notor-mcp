@@ -57,6 +57,10 @@ export interface ToolContext {
 	writes: WriteState;
 	/** Saves submitted batches and starts the review process. */
 	reviews: ReviewLauncher;
+	/** Repo path → vault notes and folders (`repoNotes` in the config), for get_note_context. */
+	repoNotes?: Readonly<Record<string, readonly string[]>>;
+	/** The working directory get_note_context uses when it is given none. */
+	cwd?: () => string;
 }
 
 /**

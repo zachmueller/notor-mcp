@@ -282,6 +282,8 @@ const baseConfig = {
 	obsidianBin: BIN,
 	autoApprovePaths: [`${DIR}/approved/`],
 	excludePaths: [`${DIR}/excluded/`, `${DIR}/Linked-Excluded`],
+	// For get_note_context: a repository that contextChecks makes with git.
+	repoNotes: { [path.join(tmpBase, "repo")]: [`${DIR}/approved/`, `${DIR}/Alpha.md`] },
 	changeLog,
 	reviewsDir: path.join(tmpBase, "reviews"),
 	review: { openBrowser: false },
@@ -533,6 +535,34 @@ async function stagedMoveChecks({ call }) {
 			/comments: these are the user's own words/.test(r.blocks.at(-1)),
 		j(r.blocks[0]),
 	);
+}
+
+// ── get_note_context ──────────────────────────────────────────────────────────────
+
+const git = (...args) =>
+	new Promise((resolve, reject) => execFile("/usr/bin/git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", ...args], (e, out) => (e ? reject(e) : resolve(out))));
+
+/** A real repository and a real linked worktree, made with git, mapped in the config. */
+async function contextChecks({ call }) {
+	const repo = path.join(tmpBase, "repo");
+	const wt = path.join(tmpBase, "repo-wt");
+	await git("init", "-q", repo);
+	await git("-C", repo, "commit", "-q", "--allow-empty", "-m", "smoke");
+	await git("-C", repo, "worktree", "add", "-q", wt);
+	await fs.mkdir(path.join(wt, "src", "deep"), { recursive: true });
+
+	let r = await call("get_note_context", { cwd: path.join(wt, "src", "deep") });
+	const lines = r.blocks[0]?.split("\n") ?? [];
+	check(
+		"get_note_context maps a subfolder of a git worktree to its main checkout's notes, with what a write there does",
+		!r.isError && lines[0] === `${wt} (a worktree of ${repo}) maps to these vault notes, through "${repo}" in repoNotes:` &&
+			lines[1] === `- ${A}/ (folder): writes apply at once. Its notes, most recently modified first:` &&
+			lines.includes(`- ${DIR}/Alpha.md (note): writes are staged for the user's review`) &&
+			lines.some((l) => l.startsWith(`  - ${A}/Plan.md (modified `)),
+		`${r.ms} ms ${j(lines.slice(0, 3))}`,
+	);
+	r = await call("get_note_context", { cwd: os.tmpdir() });
+	check("...and says there is no mapping for a folder outside it", !r.isError && /^No mapping for .*: no note is mapped to this repository\. Ask the user which note to update; don't guess\.$/.test(r.blocks[0]), j(r.blocks[0]));
 }
 
 // ── Staging, submit_for_review, and Confirm in the review process ─────────────────
@@ -1369,8 +1399,8 @@ try {
 
 	const tools = (await server.client.listTools()).tools.map((t) => t.name).sort();
 	check(
-		"the server lists its six read tools, three write tools, move_note and four staging and review tools",
-		j(tools) === j(["discard_staged", "get_backlinks", "get_outlinks", "get_review_result", "list_staged", "list_vault", "move_note", "read_frontmatter", "read_note", "replace_in_note", "search_vault", "submit_for_review", "update_frontmatter", "write_note"]),
+		"the server lists its six read tools, get_note_context, three write tools, move_note and four staging and review tools",
+		j(tools) === j(["discard_staged", "get_backlinks", "get_note_context", "get_outlinks", "get_review_result", "list_staged", "list_vault", "move_note", "read_frontmatter", "read_note", "replace_in_note", "search_vault", "submit_for_review", "update_frontmatter", "write_note"]),
 		j(tools),
 	);
 
@@ -1649,6 +1679,7 @@ try {
 		j(r.text),
 	);
 
+	await contextChecks(server);
 	await writeChecks(server);
 	await moveChecks(server);
 	await stagingChecks(server);
