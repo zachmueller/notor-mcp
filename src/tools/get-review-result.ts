@@ -67,7 +67,7 @@ async function pending(ctx: ToolContext, review: Review): Promise<ToolResult> {
 		notice([
 			serving
 				? `Its page is open in the user's browser (review process ${serving.pid}).`
-				: "Its page is not open. The review stays pending until the user opens and confirms it.",
+				: "Its page is not open. The review stays pending until the user opens and confirms it, or discards it.",
 			`To open it, the user runs: ${ctx.reviews.command(review.id)}`,
 			"Do not call get_review_result again until a notor-mcp response says the review is confirmed, or the user says it is done. Do not open or confirm the page yourself.",
 		]),

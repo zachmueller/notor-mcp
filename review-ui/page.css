@@ -20,6 +20,8 @@ section.note .path { font-family: ui-monospace, monospace; flex: 1; overflow-wra
 .problem { padding: 8px 12px; background: #fff4e0; border-bottom: 1px solid #f0d8a8; }
 .cm-editor { font-size: 13px; }
 .frozen { opacity: 0.7; }
+/* No chunk buttons on a note that still holds conflict markers, nor after Confirm or Discard (page.js). */
+section.note.markers-left .cm-chunkButtons, .frozen .cm-chunkButtons { display: none; }
 #result { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 12px 16px; margin-bottom: 40px; }
 #result h2 { font-size: 15px; margin: 0 0 8px; }
 #result li { margin: 4px 0; }

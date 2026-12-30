@@ -10,7 +10,11 @@
 // (`rebased`). Where changes overlap, it holds conflict marker blocks, and Confirm stays
 // disabled while any note has an opening or closing marker line (their exact text comes
 // from the server; a bare `=======` never counts, so a setext heading can't block). The
-// hint above such a note says what to do; it is never part of the note's text.
+// hint above such a note says what to do; it is never part of the note's text. While a
+// note holds a marker line, its chunks show no Accept / Reject buttons: Accept on a
+// marker chunk copies the markers into the comparison base, so the page would then show
+// them as if they were on disk. The buttons come back once the markers are gone, and
+// Reject note stays. After Confirm or Discard no chunk shows them.
 //
 // While it is open, the page sends a heartbeat every 15 s, and `closing` when it goes
 // away, so the review process can exit about a minute after the tab is closed. When a
@@ -49,7 +53,8 @@ const hasMarkers = (text) =>
 
 const CONFLICT_HINT =
 	"This note changed on disk after the edits were staged, and some changes overlap. Resolve each block between the marker lines " +
-	"(keep, combine or delete each side) and remove the markers, or Reject note. Confirm stays disabled until then.";
+	"(keep, combine or delete each side) and remove the markers, or Reject note. Confirm stays disabled until then, " +
+	"and the Accept and Reject buttons come back once the markers are gone.";
 let done = false;
 let heartbeat = null;
 const HEARTBEAT_MS = 15_000;
@@ -116,6 +121,7 @@ function refresh() {
 				: r.unchanged ? "nothing left to change" : `${plural(pending, "chunk", "chunks")} undecided`;
 		r.badge.classList.toggle("rejected", rejected && !conflicted);
 		r.badge.classList.toggle("conflict", conflicted);
+		r.section.classList.toggle("markers-left", conflicted);
 	}
 	confirmBtn.disabled = blocked > 0;
 	confirmBtn.textContent =
@@ -164,7 +170,7 @@ function render(data) {
 			onChange: refresh,
 		});
 		rejectBtn.addEventListener("click", () => { api.rejectAll(); refresh(); });
-		return { note, api, badge, rejectBtn, unchanged };
+		return { note, api, badge, rejectBtn, section, unchanged };
 	});
 	discardBtn.disabled = false;
 	refresh();

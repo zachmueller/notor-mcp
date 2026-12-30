@@ -147,7 +147,7 @@ describe("get_review_result", () => {
 				"Submitted 2026-12-30T09:00:00.000Z, 2 notes:\n- notes/A.md\n- notes/New.md (new note)",
 		);
 		expect(r.blocks[1]?.split("\n")).toEqual([
-			"[notor-mcp] Its page is not open. The review stays pending until the user opens and confirms it.",
+			"[notor-mcp] Its page is not open. The review stays pending until the user opens and confirms it, or discards it.",
 			`[notor-mcp] To open it, the user runs: notor-mcp review ${review.id}`,
 			"[notor-mcp] Do not call get_review_result again until a notor-mcp response says the review is confirmed, or the user says it is done. Do not open or confirm the page yourself.",
 		]);

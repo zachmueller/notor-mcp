@@ -2,7 +2,7 @@
 // `build.mjs`, ported from spikes/06-codemirror-merge/entry.js). It exposes a small
 // `NotorReview` global, so the page itself needs no build step.
 
-import { EditorState } from "@codemirror/state";
+import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, drawSelection } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
@@ -28,7 +28,9 @@ export const DIFF_CONFIG = { scanLimit: 100_000, timeout: 2000 };
  * chunks.
  */
 export function createNoteReview(parent, { original, proposed, nonce, readOnly = false, onChange = () => {} }) {
+	const frozen = new Compartment();
 	const extensions = [
+		frozen.of([]),
 		lineNumbers(),
 		history(),
 		drawSelection(),
@@ -57,7 +59,18 @@ export function createNoteReview(parent, { original, proposed, nonce, readOnly =
 		pendingChunks: () => getChunks(view.state)?.chunks.length ?? 0,
 		/** Reject the whole note: put the original back. */
 		rejectAll: () => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: original } }),
-		/** Stop all editing, after Confirm. */
-		freeze: () => { view.contentDOM.contentEditable = "false"; view.dom.classList.add("frozen"); },
+		/**
+		 * Stop all editing, after Confirm or Discard. Through the state, not the DOM:
+		 * CodeMirror rewrites the editor's class and `contenteditable` on its next update
+		 * (a focus change is enough), which undid a class set directly. The page's CSS
+		 * hides the chunk buttons under `.frozen`.
+		 */
+		freeze: () => view.dispatch({
+			effects: frozen.reconfigure([
+				EditorState.readOnly.of(true),
+				EditorView.editable.of(false),
+				EditorView.editorAttributes.of({ class: "frozen" }),
+			]),
+		}),
 	};
 }
