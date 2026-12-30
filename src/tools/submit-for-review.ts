@@ -11,7 +11,8 @@
 // the user should open it (the browser is opened for them).
 
 import { createReview, type Review } from "../review/store.js";
-import { fail, notice, ok, type ToolContext, type ToolResult } from "./context.js";
+import type { Holder } from "../review/held.js";
+import { fail, notice, ok, reviewHolders, type ToolContext, type ToolResult } from "./context.js";
 
 export const name = "submit_for_review";
 export const description =
@@ -30,6 +31,31 @@ export async function run(ctx: ToolContext): Promise<ToolResult> {
 				"notor-mcp process, so any staged earlier in this conversation are gone and were never applied. Stage them again, " +
 				"then call submit_for_review.",
 		);
+	}
+
+	// A note that is in a pending review can't go into a second one (decided 2026-12-30):
+	// the whole batch waits, so that two reviews never fight over one note.
+	const held: Array<{ path: string; holders: Holder[] }> = [];
+	try {
+		for (const o of staging.list()) {
+			const holders = await reviewHolders(ctx, o.path);
+			if (holders.length > 0) held.push({ path: o.path, holders });
+		}
+	} catch (e) {
+		return fail(`Nothing was submitted: notor-mcp could not check the pending reviews (${(e as Error).message}). The edits are still staged, NOT applied.`);
+	}
+	if (held.length > 0) {
+		const lines = held.map((h) => `- ${h.path}: under review ${h.holders.map((x) => x.id).join(", ")}`);
+		return {
+			blocks: [
+				`Nothing was submitted: ${held.length === 1 ? "a note" : `${held.length} notes`} in this batch ${held.length === 1 ? "is" : "are"} under review already, and a note can be in only one pending review.\n${lines.join("\n")}`,
+				notice([
+					"Everything is still staged, NOT applied. Either drop the staged edits of these notes with discard_staged (paths) and submit the rest, or wait until the user has confirmed or discarded those reviews.",
+					"list_staged shows the pending reviews. Only the user opens, confirms or discards a review.",
+				]),
+			],
+			isError: true,
+		};
 	}
 
 	const batch = staging.takeAll();

@@ -71,7 +71,7 @@ export async function run(ctx: ToolContext, args: ReadNoteArgs): Promise<ToolRes
 
 	let content: string;
 	let validUtf8 = true;
-	const warnings: string[] = [];
+	const warnings: string[] = note.underReview ? [note.underReview] : [];
 	if (staged) {
 		content = staged.proposedContent;
 		warnings.push(await stagedWarning(ctx, staged));

@@ -345,8 +345,11 @@ describe("submit_for_review", () => {
 			],
 		});
 
-		// After submit, read_note shows the disk again, and a new edit starts a new batch.
-		expect((await call(readNote, { path: "notes/Plain" })).blocks).toEqual(["alpha\nbeta\ngamma\n"]);
+		// After submit, read_note shows the disk again (with the review's warning), and a new edit starts a new batch.
+		expect((await call(readNote, { path: "notes/Plain" })).blocks).toEqual([
+			`[notor-mcp] ⚠ notes/Plain.md is in pending review ${id}: edits to it are refused until the user confirms or discards that review. list_staged shows it.`,
+			"alpha\nbeta\ngamma\n",
+		]);
 		expect(text(await call(submitForReview, {}))).toMatch(/^Nothing staged/);
 	});
 
@@ -364,17 +367,35 @@ describe("submit_for_review", () => {
 	});
 
 	it("keeps everything staged when the review cannot be saved", async () => {
-		const { call, ctx, dir } = await setup();
-		// A file where the reviews folder should be.
+		const { call, ctx, reviews } = await setup();
+		// A reviews folder that can be listed but not written to.
+		await fs.mkdir(reviews.dir, { recursive: true });
+		await fs.chmod(reviews.dir, 0o500);
+		try {
+			await call(writeNote, { path: "notes/New", content: "x" });
+			const r = await call(submitForReview, {});
+			expect(r.isError).toBe(true);
+			expect(text(r)).toMatch(/^Nothing was submitted: the review could not be saved .* The edits are still staged, NOT applied\./);
+			expect(staged(ctx, "notes/New.md")).toBe("x");
+			expect(ctx.writes.submitted.size).toBe(0);
+		} finally {
+			await fs.chmod(reviews.dir, 0o700);
+		}
+	});
+
+	it("refuses a write when the pending reviews cannot be checked, and stages nothing", async () => {
+		const { call, ctx, dir, backend } = await setup();
+		// A file where the reviews folder should be: it can't be listed.
 		const blocked = path.join(dir, "blocked");
 		await fs.writeFile(blocked, "");
 		ctx.reviews = new RecordingReviewLauncher(path.join(blocked, "reviews"));
-		await call(writeNote, { path: "notes/New", content: "x" });
-		const r = await call(submitForReview, {});
+		const r = await call(writeNote, { path: "notes/New", content: "x" });
 		expect(r.isError).toBe(true);
-		expect(text(r)).toMatch(/^Nothing was submitted: the review could not be saved .* The edits are still staged, NOT applied\./);
-		expect(staged(ctx, "notes/New.md")).toBe("x");
-		expect(ctx.writes.submitted.size).toBe(0);
+		expect(text(r)).toMatch(/^Nothing was staged or written\. notor-mcp could not check whether notes\/New\.md is in a pending review: ENOTDIR/);
+		const a = await call(replaceInNote, { path: "ai/Approved", changes: [{ old_text: "approved", new_text: "x" }] });
+		expect(text(a)).toMatch(/^Nothing was written\. notor-mcp could not check/);
+		expect(ctx.writes.staging.size).toBe(0);
+		expect(backend.writes).toEqual([]);
 	});
 
 	it("says where the page is when no browser is opened", async () => {
@@ -401,11 +422,11 @@ describe("list_staged", () => {
 		await call(writeNote, { path: "notes/New", content: "new\n" });
 		const mine = /as (r-[0-9a-z]{4})/.exec((await call(submitForReview, {})).blocks[0] ?? "")?.[1] ?? "";
 		await call(writeNote, { path: "notes/Later", content: "later\n" });
-		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "gamma", new_text: "GAMMA" }] });
+		await call(updateFrontmatter, { path: "notes/Journal", set: { status: "done" } });
 
 		const draft = {
 			version: 1 as const, status: "pending" as const, session: "s-other", vault: "test-vault", result: null,
-			notes: [{ path: "notes/Journal.md", baseContent: "x", baseHash: null, proposedContent: "y" }],
+			notes: [{ path: "notes/Other.md", baseContent: "x", baseHash: null, proposedContent: "y" }],
 		};
 		const theirs = await createReview(reviews.dir, { ...draft, createdAt: new Date(Date.now() - 2 * 86_400_000).toISOString() });
 		const done = await createReview(reviews.dir, { ...draft, createdAt: new Date().toISOString() });
@@ -416,12 +437,12 @@ describe("list_staged", () => {
 		const r = await call(listStaged, {});
 		expect(r.isError).toBeUndefined();
 		expect(r.blocks[0]).toBe(
-			"Staged in this session, NOT applied and not submitted: 2 notes\n- notes/Later.md (new note, 1 staged edit)\n- notes/Plain.md (1 staged edit)",
+			"Staged in this session, NOT applied and not submitted: 2 notes\n- notes/Later.md (new note, 1 staged edit)\n- notes/Journal.md (1 staged edit)",
 		);
 		const mineReview = await readReview(reviews.dir, mine);
 		expect(r.blocks[1]).toBe(
 			"Submitted reviews waiting for the user (pending), from any session: 2 reviews. Their notes can't be edited until each is confirmed or discarded.\n" +
-				`- ${theirs.id}: submitted ${theirs.createdAt} (2 days ago), page open (process ${process.pid}), 1 note\n    notes/Journal.md\n` +
+				`- ${theirs.id}: submitted ${theirs.createdAt} (2 days ago), page open (process ${process.pid}), 1 note\n    notes/Other.md\n` +
 				`- ${mine}: submitted ${mineReview?.createdAt} (just now), by this session, page not open, 2 notes\n    notes/Plain.md\n    notes/New.md (new note)`,
 		);
 		expect(r.blocks[2]?.split("\n")).toEqual([
@@ -497,5 +518,108 @@ describe("discard_staged", () => {
 		expect(w.isError).toBe(true);
 		expect(text(w)).toMatch(/read it/i);
 		expect(await disk("notes/Plain.md")).toBe("alpha\nbeta\ngamma\n");
+	});
+});
+
+describe("a note in a pending review", () => {
+	/** A pending review from another session that holds these notes. */
+	async function heldBy(reviewsDir: string, paths: string[]) {
+		return createReview(reviewsDir, {
+			version: 1, status: "pending", createdAt: "2026-12-30T09:00:00.000Z", session: "s-other", vault: "test-vault", result: null,
+			notes: paths.map((p) => ({ path: p, baseContent: "x", baseHash: null, proposedContent: "y" })),
+		});
+	}
+
+	it("refuses every write tool, from any session, with the reopen and discard commands, and stages nothing", async () => {
+		const { call, ctx, reviews, backend } = await setup();
+		const review = await heldBy(reviews.dir, ["notes/Plain.md", "notes/Journal.md", "notes/New.md"]);
+		const attempts = [
+			await call(replaceInNote, { path: "notes/plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] }),
+			await call(updateFrontmatter, { path: "notes/Journal", set: { status: "done" } }),
+			await call(writeNote, { path: "notes/new", content: "new\n" }),
+		];
+		for (const [r, p] of attempts.map((r, i) => [r, ["notes/Plain.md", "notes/Journal.md", "notes/new.md"][i]] as const)) {
+			expect(r.isError).toBe(true);
+			expect(r.blocks[0]).toBe(
+				`Nothing was staged or written. Note ${p} is under review ${review.id} — ask the user to finish or discard it. ` +
+					"Edits to it are refused, from any session, until that review is confirmed or discarded.",
+			);
+			expect(r.blocks[1]?.split("\n")).toEqual([
+				`[notor-mcp] Review ${review.id}'s page is not open.`,
+				`[notor-mcp] To open it, the user runs: notor-mcp review ${review.id}`,
+				`[notor-mcp] To discard it, the user runs: notor-mcp review --discard ${review.id}`,
+				"[notor-mcp] Only the user opens, confirms or discards a review: do not run these commands yourself.",
+			]);
+		}
+		expect(ctx.writes.staging.size).toBe(0);
+		expect(backend.writes).toEqual([]);
+	});
+
+	it("refuses an approved write too, says when the page is open, and lets go once the review is discarded", async () => {
+		const { call, reviews, disk } = await setup();
+		const review = await heldBy(reviews.dir, ["ai/Approved.md"]);
+		await claimServing(reviews.dir, review.id, { pid: process.pid, url: "http://127.0.0.1:1/r/secret/", startedAt: "x" });
+		const r = await call(replaceInNote, { path: "ai/Approved", changes: [{ old_text: "approved", new_text: "changed" }] });
+		expect(r.isError).toBe(true);
+		expect(r.blocks[0]).toMatch(new RegExp(`^Nothing was written\\. Note ai/Approved\\.md is under review ${review.id}`));
+		expect(r.blocks[1]).toContain(`Review ${review.id}'s page is open in the user's browser (review process ${process.pid}).`);
+		expect(r.blocks.join("\n")).not.toContain("secret");
+		expect(await disk("ai/Approved.md")).toBe("approved\n");
+
+		await saveReview(reviews.dir, { ...review, status: "discarded", discarded: { at: "x", by: "command" } });
+		const again = await call(replaceInNote, { path: "ai/Approved", changes: [{ old_text: "approved", new_text: "changed" }] });
+		expect(again.isError).toBeUndefined();
+		expect(await disk("ai/Approved.md")).toBe("changed\n");
+	});
+
+	it("refuses edits in the session that submitted the review", async () => {
+		const { call } = await setup();
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] });
+		const id = /as (r-[0-9a-z]{4})/.exec((await call(submitForReview, {})).blocks[0] ?? "")?.[1] ?? "";
+		const r = await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "beta", new_text: "BETA" }] });
+		expect(r.isError).toBe(true);
+		expect(r.blocks[0]).toContain(`is under review ${id}`);
+	});
+
+	it("names every review that holds the note", async () => {
+		const { call, reviews } = await setup();
+		const a = await heldBy(reviews.dir, ["notes/Plain.md"]);
+		const b = await heldBy(reviews.dir, ["notes/plain.md"]);
+		const r = await call(writeNote, { path: "notes/Plain", content: "x" });
+		const ids = [a.id, b.id].sort().join(", ");
+		expect(r.blocks[0]).toContain(`is under review ${ids} — ask the user to finish or discard it. Edits to it are refused, from any session, until those reviews are confirmed or discarded.`);
+		expect(r.blocks[1]?.match(/To discard it/g)).toHaveLength(2);
+	});
+
+	it("warns on read_note (staged or raw) and read_frontmatter, in a block of its own before the text", async () => {
+		const { call, reviews } = await setup();
+		const review = await heldBy(reviews.dir, ["notes/Journal.md"]);
+		const warning = `[notor-mcp] ⚠ notes/Journal.md is in pending review ${review.id}: edits to it are refused until the user confirms or discards that review. list_staged shows it.`;
+		expect((await call(readNote, { path: "notes/Journal" })).blocks).toEqual([warning, "# Journal\n\nFirst line.\nSecond line.\n"]);
+		expect((await call(readNote, { path: "notes/Journal", raw: true })).blocks[0]).toBe(warning);
+		const fm = await call(readFrontmatter, { path: "notes/Journal" });
+		expect(fm.blocks[0]).toBe(warning);
+		expect(JSON.parse(fm.blocks[1] ?? "")).toEqual({ status: "draft" });
+		expect((await call(readNote, { path: "notes/Plain" })).blocks).toEqual(["alpha\nbeta\ngamma\n"]);
+	});
+
+	it("refuses to submit a batch with a note another review holds, and keeps everything staged", async () => {
+		const { call, ctx, reviews } = await setup();
+		await call(replaceInNote, { path: "notes/Plain", changes: [{ old_text: "alpha", new_text: "ALPHA" }] });
+		await call(writeNote, { path: "notes/New", content: "new\n" });
+		// Another session submits Plain after this one staged it.
+		const other = await heldBy(reviews.dir, ["notes/Plain.md"]);
+		const r = await call(submitForReview, {});
+		expect(r.isError).toBe(true);
+		expect(r.blocks[0]).toBe(
+			`Nothing was submitted: a note in this batch is under review already, and a note can be in only one pending review.\n- notes/Plain.md: under review ${other.id}`,
+		);
+		expect(r.blocks[1]).toMatch(/Everything is still staged, NOT applied\. Either drop the staged edits of these notes with discard_staged/);
+		expect(ctx.writes.staging.size).toBe(2);
+		expect(reviews.launched).toEqual([]);
+
+		await call(discardStaged, { paths: ["notes/Plain"] });
+		const ok = await call(submitForReview, {});
+		expect(ok.blocks[0]).toMatch(/^Submitted for review as r-[0-9a-z]{4}: 1 note\./);
 	});
 });

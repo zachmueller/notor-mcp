@@ -30,6 +30,7 @@ export function frontmatterData(text: string): Record<string, unknown> {
 export async function run(ctx: ToolContext, args: { path: string }): Promise<ToolResult> {
 	const note = await readableNote(ctx, args.path);
 	if (isResult(note)) return note;
+	const review = note.underReview ? [notice([note.underReview])] : [];
 	if (note.overlay) {
 		let data: Record<string, unknown>;
 		try {
@@ -38,10 +39,11 @@ export async function run(ctx: ToolContext, args: { path: string }): Promise<Too
 			return fail(`The staged version of ${note.path} has frontmatter that is not valid YAML: ${(e as Error).message}`);
 		}
 		return ok(
+			...review,
 			notice([`⚠ These are the properties of the staged version of ${note.path}, with edits NOT yet applied.`]),
 			JSON.stringify(data, null, 2),
 		);
 	}
 	const properties = await ctx.backend.properties(note.path);
-	return ok(JSON.stringify(properties ?? {}, null, 2));
+	return ok(...review, JSON.stringify(properties ?? {}, null, 2));
 }

@@ -405,7 +405,12 @@ async function stagingChecks({ call }) {
 		j(review.notes.map((n) => n.path)),
 	);
 	r = await call("read_note", { path: `${S}/Edit` });
-	check("after submit, read_note shows the disk again", r.blocks[0] === before.Edit && reminderCount(r) === 0, j(r.blocks));
+	check(
+		"after submit, read_note shows the disk again, after a warning that the note is in the pending review",
+		r.blocks[0] === `[notor-mcp] ⚠ ${S}/Edit.md is in pending review ${id}: edits to it are refused until the user confirms or discards that review. list_staged shows it.` &&
+			r.blocks[1] === before.Edit && reminderCount(r) === 0,
+		j(r.blocks),
+	);
 
 	const serving = JSON.parse(await fs.readFile(path.join(baseConfig.reviewsDir, `${id}.serving.json`), "utf8"));
 	const url = serving.url;
@@ -687,6 +692,80 @@ async function discardChecks({ call }) {
 			(await disk(`${S}/Fm.md`)) === fmBefore && !(await exists(`${S}/Never.md`)) && (await changeLines()).length === changesBefore,
 		j([listedStaged, one.blocks[0], r.blocks[0]]),
 	);
+}
+
+async function heldChecks({ call }) {
+	let r;
+	const reviewsDir = baseConfig.reviewsDir;
+	const edit = `${S}/Edit.md`;
+	const before = await disk(edit);
+
+	// This session stages Edit.md; another session then stages and submits it.
+	await call("replace_in_note", { path: `${S}/Edit`, changes: [{ old_text: "Second line.", new_text: "Second line, from session A." }] });
+	const other = await startServer(baseConfig);
+	const approved = await startServer({ ...baseConfig, autoApprovePaths: [...baseConfig.autoApprovePaths, `${S}/`] });
+	try {
+		await other.call("replace_in_note", { path: `${S}/Edit`, changes: [{ old_text: "First line, edited.", new_text: "First line, from session B." }] });
+		r = await other.call("submit_for_review", {});
+		const id = /^Submitted for review as (r-[0-9a-z]{4})/.exec(r.blocks[0])?.[1];
+		const serving = id ? JSON.parse(await fs.readFile(path.join(reviewsDir, `${id}.serving.json`), "utf8")) : null;
+		if (!id || !serving) {
+			check("another session submits a review of Edit.md", false, j(r.blocks));
+			return;
+		}
+
+		r = await call("replace_in_note", { path: `${S}/edit`, changes: [{ old_text: "Second line, from session A.", new_text: "again" }] });
+		check(
+			"a gated edit to a note in another session's pending review is refused, with the page's process and both commands for the user",
+			r.isError && r.blocks[0].startsWith(`Nothing was staged or written. Note ${edit} is under review ${id} — ask the user to finish or discard it.`) &&
+				r.blocks[1].includes(`Review ${id}'s page is open in the user's browser (review process ${serving.pid}).`) &&
+				new RegExp(`To open it, the user runs: \\S+ \\S+ review ${id} --config `).test(r.blocks[1]) &&
+				new RegExp(`To discard it, the user runs: \\S+ \\S+ review --discard ${id} --config `).test(r.blocks[1]) &&
+				/do not run these commands yourself/.test(r.blocks[1]) && !/http:/.test(r.text) && (await disk(edit)) === before,
+			`${r.ms} ms; ${j(r.blocks[0])}`,
+		);
+		r = await call("read_note", { path: `${S}/Edit`, raw: true });
+		check(
+			"read_note warns that the note is in a pending review, in a block before the text",
+			r.blocks[0] === `[notor-mcp] ⚠ ${edit} is in pending review ${id}: edits to it are refused until the user confirms or discards that review. list_staged shows it.` &&
+				r.blocks.includes(before),
+			`${r.ms} ms; ${j(r.blocks[0])}`,
+		);
+		const reviewFiles = async () => (await fs.readdir(reviewsDir)).filter((n) => /^r-[0-9a-z]+\.json$/.test(n)).length;
+		const filesBefore = await reviewFiles();
+		r = await call("submit_for_review", {});
+		const stillStaged = reminderCount(r);
+		check(
+			"submit_for_review refuses a batch with a note another review holds, and keeps it staged",
+			r.isError && r.blocks[0] === `Nothing was submitted: a note in this batch is under review already, and a note can be in only one pending review.\n- ${edit}: under review ${id}` &&
+				stillStaged === 1 && (await reviewFiles()) === filesBefore,
+			j(r.blocks[0]),
+		);
+		r = await approved.call("replace_in_note", { path: `${S}/Edit`, changes: [{ old_text: "First line, edited.", new_text: "applied at once?" }] });
+		check(
+			"a write under autoApprovePaths to a note in a pending review is refused too, and nothing is written",
+			r.isError && r.blocks[0].startsWith(`Nothing was written. Note ${edit} is under review ${id}`) && (await disk(edit)) === before,
+			j(r.blocks[0]),
+		);
+
+		// The user discards it on the page: the note is free again.
+		const data = JSON.parse((await httpRequest(`${serving.url}review.json`)).body);
+		await httpRequest(`${serving.url}discard`, {
+			method: "POST", headers: { "Content-Type": "application/json" }, body: j({ loadId: data.loadId }),
+		});
+		await waitFor("the review process to exit", async () => pidGone(serving.pid), 10_000).catch(() => {});
+		r = await call("replace_in_note", { path: `${S}/Edit`, changes: [{ old_text: "Second line, from session A.", new_text: "Second line, staged after the discard." }] });
+		const read = await call("read_note", { path: `${S}/Edit`, raw: true });
+		check(
+			"once the review is discarded, edits to the note are taken again and reads no longer warn",
+			STAGED.test(r.text) && read.blocks[0] !== undefined && !/pending review/.test(read.text),
+			j(r.blocks[0].slice(0, 80)),
+		);
+	} finally {
+		await other.close();
+		await approved.close();
+		await call("discard_staged", {});
+	}
 }
 
 async function writeChecks({ call }) {
@@ -1180,6 +1259,7 @@ try {
 	await writeChecks(server);
 	await stagingChecks(server);
 	await discardChecks(server);
+	await heldChecks(server);
 
 	// ── Many calls in a row: the hang must be survived every time ────────────────
 	{

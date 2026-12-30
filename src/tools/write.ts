@@ -10,7 +10,7 @@ import type { ApplyResult } from "../backend/types.js";
 import type { CheckOptions, GateDecision } from "../gate.js";
 import { canonicalise } from "../paths.js";
 import type { Overlay } from "../staging.js";
-import { fail, gateOptionsFor, notice, type ToolContext, type ToolResult } from "./context.js";
+import { fail, gateOptionsFor, notice, reviewHolders, underReviewRefusal, type ToolContext, type ToolResult } from "./context.js";
 
 /**
  * How many times `replace_in_note` and `update_frontmatter` read the note, compute the
@@ -25,7 +25,11 @@ export type WriteTarget =
 	| { decision: "approved"; path: string; exists: boolean }
 	| { decision: "gated"; path: string; exists: boolean; overlay: Overlay | undefined };
 
-/** Gate a note for writing. Excluded and refused paths stop here. */
+/**
+ * Gate a note for writing. Excluded and refused paths stop here, and so does a note in
+ * a pending review, approved or not (a note can be under review and approved when the
+ * config changed after the submit).
+ */
 export async function writableNote(
 	ctx: ToolContext,
 	input: string,
@@ -35,9 +39,17 @@ export async function writableNote(
 	if (decision.decision === "excluded" || decision.decision === "refused") {
 		return fail(`${decision.message} Nothing was written.`);
 	}
-	if (decision.decision === "approved") return { decision: "approved", path: decision.path, exists: decision.exists };
-	const overlay = ctx.writes.staging.get(decision.path);
-	return { decision: "gated", path: overlay?.path ?? decision.path, exists: decision.exists, overlay };
+	const overlay = decision.decision === "gated" ? ctx.writes.staging.get(decision.path) : undefined;
+	const path = overlay?.path ?? decision.path;
+	const nothing = decision.decision === "approved" ? "Nothing was written." : "Nothing was staged or written.";
+	try {
+		const holders = await reviewHolders(ctx, path);
+		if (holders.length > 0) return underReviewRefusal(ctx, path, holders, nothing);
+	} catch (e) {
+		return fail(`${nothing} notor-mcp could not check whether ${path} is in a pending review: ${(e as Error).message}`);
+	}
+	if (decision.decision === "approved") return { decision: "approved", path, exists: decision.exists };
+	return { decision: "gated", path, exists: decision.exists, overlay };
 }
 
 /**

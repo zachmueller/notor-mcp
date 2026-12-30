@@ -5,7 +5,9 @@ import type { ChangeLog } from "../change-log.js";
 import type { CheckOptions, GateDecision, PathGate } from "../gate.js";
 import { canonicalise } from "../paths.js";
 import type { Logger } from "../log.js";
+import { PendingNotes, type Holder } from "../review/held.js";
 import type { ReviewLauncher } from "../review/launch.js";
+import { readServing } from "../review/store.js";
 import { SubmittedReviews } from "../review/watch.js";
 import { StagingArea, type Overlay } from "../staging.js";
 import { ReadTracker } from "./read-tracker.js";
@@ -19,6 +21,8 @@ export interface WriteState {
 	staging: StagingArea;
 	/** The reviews this session submitted whose result it has not read yet. */
 	submitted: SubmittedReviews;
+	/** Which notes the pending reviews on disk hold, from any session. */
+	held: PendingNotes;
 	/** Wait for Obsidian's next autosave, after a write was refused for unsaved typing. */
 	waitForAutosave: () => Promise<void>;
 	/** Whether a missing `view.dirty` has been logged yet (once per session). */
@@ -40,6 +44,7 @@ export function newWriteState(
 		reads: new ReadTracker(),
 		staging: new StagingArea(),
 		submitted: new SubmittedReviews(),
+		held: new PendingNotes(),
 		waitForAutosave,
 		flagMissingLogged: false,
 	};
@@ -122,12 +127,73 @@ export function gateOptionsFor(ctx: ToolContext, input: string, options: CheckOp
 export async function readableNote(
 	ctx: ToolContext,
 	input: string,
-): Promise<{ path: string; exists: boolean; overlay: Overlay | undefined } | ToolResult> {
+): Promise<{ path: string; exists: boolean; overlay: Overlay | undefined; underReview: string | null } | ToolResult> {
 	const decision = await ctx.gate.checkNote(input, gateOptionsFor(ctx, input));
 	if (decision.decision === "excluded" || decision.decision === "refused") return fail(decision.message);
 	const overlay = decision.decision === "gated" ? ctx.writes.staging.get(decision.path) : undefined;
 	if (!decision.exists && !overlay) return fail(`Note not found: ${decision.path}`);
-	return { path: overlay?.path ?? decision.path, exists: decision.exists, overlay };
+	const path = overlay?.path ?? decision.path;
+	return { path, exists: decision.exists, overlay, underReview: await reviewWarning(ctx, path) };
+}
+
+// ── Notes in a pending review ─────────────────────────────────────────────────────
+//
+// A note in a pending review on disk, from any session, can't be edited until the user
+// confirms or discards that review (design note, "Submit freezes a batch"). Writes are
+// refused, approved ones too, and so is a submit that includes such a note; reads only
+// warn (all decided 2026-12-30).
+
+/** The pending reviews that hold a note. Throws when the reviews folder can't be read. */
+export const reviewHolders = (ctx: ToolContext, path: string): Promise<Holder[]> =>
+	ctx.writes.held.holders(ctx.reviews.dir, ctx.reviews.vault, path, ctx.log);
+
+const reviewIds = (holders: readonly Holder[]) => holders.map((h) => h.id).join(", ");
+
+/** Whether each review's page is open, and the commands for the user, as notice lines. */
+async function reviewCommands(ctx: ToolContext, holders: readonly Holder[]): Promise<string[]> {
+	const lines: string[] = [];
+	for (const { id } of holders) {
+		const serving = await readServing(ctx.reviews.dir, id);
+		lines.push(
+			serving ? `Review ${id}'s page is open in the user's browser (review process ${serving.pid}).` : `Review ${id}'s page is not open.`,
+			`To open it, the user runs: ${ctx.reviews.command(id)}`,
+			`To discard it, the user runs: ${ctx.reviews.discardCommand(id)}`,
+		);
+	}
+	lines.push("Only the user opens, confirms or discards a review: do not run these commands yourself.");
+	return lines;
+}
+
+/** The refusal for a write to a note in a pending review. */
+export async function underReviewRefusal(
+	ctx: ToolContext,
+	path: string,
+	holders: readonly Holder[],
+	nothing: string,
+): Promise<ToolResult> {
+	const which = holders.length === 1 ? "that review is" : "those reviews are";
+	return {
+		blocks: [
+			`${nothing} Note ${path} is under review ${reviewIds(holders)} — ask the user to finish or discard it. ` +
+				`Edits to it are refused, from any session, until ${which} confirmed or discarded.`,
+			notice(await reviewCommands(ctx, holders)),
+		],
+		isError: true,
+	};
+}
+
+/** The warning a read of a note in a pending review carries, or null. */
+async function reviewWarning(ctx: ToolContext, path: string): Promise<string | null> {
+	let holders: Holder[];
+	try {
+		holders = await reviewHolders(ctx, path);
+	} catch (e) {
+		ctx.log(`could not check whether ${path} is in a pending review: ${(e as Error).message}`);
+		return null;
+	}
+	if (holders.length === 0) return null;
+	const which = holders.length === 1 ? "that review" : "those reviews";
+	return `⚠ ${path} is in pending review ${reviewIds(holders)}: edits to it are refused until the user confirms or discards ${which}. list_staged shows it.`;
 }
 
 /** The same for a folder. */
