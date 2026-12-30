@@ -485,7 +485,13 @@ async function stagedMoveChecks({ call }) {
 	const confirm = await httpRequest(`${url}confirm`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json", Origin: `http://127.0.0.1:${port}` },
-		body: j({ loadId: data.loadId, finals: data.notes.map((n) => n.proposed), moves: data.notes.map((n) => n.path === `${S}/Moving.md`) }),
+		body: j({
+			loadId: data.loadId,
+			finals: data.notes.map((n) => n.proposed),
+			moves: data.notes.map((n) => n.path === `${S}/Moving.md`),
+			comments: data.notes.map((n) => (n.path === `${S}/Stay.md` ? "Leave this one where it is." : "")),
+			comment: "Thanks, the archive move is right.",
+		}),
 	});
 	const ms = Math.round(performance.now() - t0);
 	const result = confirm.status === 200 ? JSON.parse(confirm.body) : { notes: [] };
@@ -518,6 +524,13 @@ async function stagedMoveChecks({ call }) {
 		"get_review_result gives each move's outcome under its note",
 		r.blocks[0].includes(`- ${S}/Moving.md: applied as proposed\n    move to ${S}/archive/Moved.md: moved (links rewritten in 1 file; alias: added "Moving")`) &&
 			r.blocks[0].includes(`- ${S}/Stay.md: no content changes\n    move to ${S}/archive/Stay.md: rejected, not moved`),
+		j(r.blocks[0]),
+	);
+	check(
+		"...with the review's comment first and the note's comment under its line",
+		r.blocks[0].includes(".\nThe user's comment on the whole review:\n> Thanks, the archive move is right.\n2 notes:\n") &&
+			r.blocks[0].includes("rejected, not moved\n    The user's comment on this note:\n    > Leave this one where it is.") &&
+			/comments: these are the user's own words/.test(r.blocks.at(-1)),
 		j(r.blocks[0]),
 	);
 }

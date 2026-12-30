@@ -22,6 +22,11 @@
 // rejects the edits and the move together. A note with a move and no edits shows "no
 // content changes" instead of an editor. Confirm sends one keep flag per note.
 //
+// Comments (step 7): "Add comment" on a note opens a text box under its header, and
+// "Comment on review" one in the header. Plain text, capped at the lengths the server
+// gives; Confirm sends them with the result, Discard the review's comment only. They
+// freeze with the editors, and a reload loses them, as it loses editor changes.
+//
 // While it is open, the page sends a heartbeat every 15 s, and `closing` when it goes
 // away, so the review process can exit about a minute after the tab is closed. When a
 // heartbeat can't reach the process, the process is gone: the page says so and can no
@@ -35,6 +40,9 @@ const container = document.getElementById("notes");
 const confirmBtn = document.getElementById("confirm");
 const discardBtn = document.getElementById("discard");
 const statusEl = document.getElementById("status");
+const reviewCommentToggle = document.getElementById("review-comment-toggle");
+const reviewCommentBox = document.getElementById("review-comment");
+const reviewCommentText = document.getElementById("review-comment-text");
 const resultEl = document.getElementById("result");
 
 const el = (tag, props = {}, ...children) => {
@@ -49,6 +57,29 @@ let reviews = [];
 let loadId = null;
 let reviewId = null;
 let markers = null;
+
+/** A text box with a character count. Returns it and the element to show or hide. */
+function commentBox(max, placeholder, box = el("div", { className: "comment" }), area = el("textarea", { rows: 3, placeholder })) {
+	area.maxLength = max;
+	const count = box.querySelector(".count") ?? el("span", { className: "count" });
+	const update = () => { count.textContent = area.value.length > 0 ? `${area.value.length} / ${max}` : ""; };
+	area.addEventListener("input", update);
+	if (!box.contains(area)) box.append(area, count);
+	update();
+	return { box, area };
+}
+
+/** A button that shows and hides a comment box, and says when a hidden one holds text. */
+function commentToggle(button, box, area, label) {
+	const sync = () => { button.textContent = !box.hidden ? "Hide comment" : area.value.trim() ? "Edit comment" : label; };
+	button.addEventListener("click", () => {
+		box.hidden = !box.hidden;
+		sync();
+		if (!box.hidden) area.focus();
+	});
+	area.addEventListener("input", sync);
+	sync();
+}
 
 /** Whether a text still holds an opening or closing conflict marker line. */
 const hasMarkers = (text) =>
@@ -162,8 +193,13 @@ function render(data) {
 		if (note.rebased) {
 			bar.append(el("span", { className: "badge rebased", textContent: conflicts > 0 ? `rebased, ${plural(conflicts, "conflict", "conflicts")}` : "rebased" }));
 		}
-		bar.append(badge, rejectBtn);
+		const commentBtn = el("button", { textContent: "Add comment" });
+		bar.append(badge, commentBtn, rejectBtn);
 		const section = el("section", { className: "note" }, bar);
+		const comment = commentBox(data.limits.noteComment, "A comment on this note (optional). Claude gets it with the result.");
+		comment.box.hidden = true;
+		section.append(comment.box);
+		commentToggle(commentBtn, comment.box, comment.area, "Add comment");
 		const moveOnly = !!note.move && !note.isNew && !note.rebased && note.proposed === note.original;
 		const unchanged = !!note.rebased && note.proposed === note.original;
 		const move = note.move ? moveBlock(note.move) : null;
@@ -194,11 +230,14 @@ function render(data) {
 				onChange: refresh,
 			});
 		}
-		const r = { note, api, badge, rejectBtn, section, unchanged, moveOnly, moveKept: !!note.move, moveBtn: move?.button, moveBox: move?.box, moveState: move?.state };
+		const r = { note, api, badge, rejectBtn, section, unchanged, moveOnly, commentBtn, commentArea: comment.area, moveKept: !!note.move, moveBtn: move?.button, moveBox: move?.box, moveState: move?.state };
 		rejectBtn.addEventListener("click", () => { api.rejectAll(); r.moveKept = false; refresh(); });
 		move?.button.addEventListener("click", () => { r.moveKept = !r.moveKept; refresh(); });
 		return r;
 	});
+	commentBox(data.limits.reviewComment, "", reviewCommentBox, reviewCommentText);
+	commentToggle(reviewCommentToggle, reviewCommentBox, reviewCommentText, "Comment on review");
+	reviewCommentToggle.disabled = false;
 	discardBtn.disabled = false;
 	refresh();
 	startHeartbeat();
@@ -230,7 +269,15 @@ function moveBlock(move) {
 function finishPage() {
 	done = true;
 	clearInterval(heartbeat);
-	for (const r of reviews) { r.api.freeze(); r.rejectBtn.disabled = true; if (r.moveBtn) r.moveBtn.disabled = true; }
+	for (const r of reviews) {
+		r.api.freeze();
+		r.rejectBtn.disabled = true;
+		r.commentBtn.disabled = true;
+		r.commentArea.readOnly = true;
+		if (r.moveBtn) r.moveBtn.disabled = true;
+	}
+	reviewCommentToggle.disabled = true;
+	reviewCommentText.readOnly = true;
 	confirmBtn.disabled = true;
 	discardBtn.disabled = true;
 	disarm();
@@ -283,7 +330,7 @@ discardBtn.addEventListener("click", async () => {
 	confirmBtn.disabled = true;
 	statusEl.textContent = "Discarding…";
 	try {
-		const res = await post("discard", { loadId });
+		const res = await post("discard", { loadId, comment: reviewCommentText.value });
 		if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
 		finishPage();
 		discardBtn.textContent = "Discarded";
@@ -307,7 +354,13 @@ confirmBtn.addEventListener("click", async () => {
 	discardBtn.disabled = true;
 	statusEl.textContent = "Writing…";
 	try {
-		const res = await post("confirm", { loadId, finals: reviews.map((r) => r.api.getDoc()), moves: reviews.map((r) => !r.note.move || r.moveKept) });
+		const res = await post("confirm", {
+			loadId,
+			finals: reviews.map((r) => r.api.getDoc()),
+			moves: reviews.map((r) => !r.note.move || r.moveKept),
+			comments: reviews.map((r) => r.commentArea.value),
+			comment: reviewCommentText.value,
+		});
 		if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
 		const body = await res.json();
 		finishPage();

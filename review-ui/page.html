@@ -9,16 +9,22 @@
 	<header>
 		<h1 id="title">notor-mcp review</h1>
 		<span id="status" role="status"></span>
+		<button id="review-comment-toggle" disabled>Comment on review</button>
 		<button id="discard" disabled>Discard review</button>
 		<button id="confirm" disabled>Confirm</button>
+		<div id="review-comment" class="comment" hidden>
+			<textarea id="review-comment-text" rows="3" placeholder="A comment on the whole review (optional). Claude gets it with the result, also when you discard."></textarea>
+			<span class="count"></span>
+		</div>
 	</header>
 	<main>
 		<p class="help">
 			Each highlighted chunk is a proposed change. <b>Accept</b> keeps it, <b>Reject</b> puts the original back, and
 			you can edit the text directly. Changes on neighbouring lines share one chunk. <b>Confirm</b> writes every note
 			exactly as shown: a chunk you did not decide is kept as proposed. A proposed move has its own <b>Reject move</b>,
-			and runs after every note's edits. <b>Discard review</b> drops the whole review without writing anything, and
-			frees its notes for new edits.
+			and runs after every note's edits. <b>Add comment</b> on a note, or <b>Comment on review</b>, sends Claude your
+			words with the result. <b>Discard review</b> drops the whole review without writing anything, and frees its
+			notes for new edits.
 		</p>
 		<div id="notes"></div>
 		<section id="result" hidden></section>

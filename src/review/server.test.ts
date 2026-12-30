@@ -409,3 +409,41 @@ describe("the review server: proposed moves", () => {
 		]);
 	});
 });
+
+describe("the review server: comments", () => {
+	const FINALS = ["ONE\ntwo\nTHREE\n", "b\n", "# New\n"];
+
+	it("saves a comment per note and one on the review with the result, trailing space off, empty ones left out", async () => {
+		const { request, prefix, json, load, reviewsDir, review, running } = await setup();
+		const { loadId } = await load();
+		expect((await load() as unknown as { limits: unknown }).limits).toEqual({ noteComment: 2000, reviewComment: 4000 });
+		const res = await request(`${prefix}confirm`, json({ loadId, finals: FINALS, comments: ["Keep it short.\n\n", "  ", "Why a new note?"], comment: "Mostly fine.\nSee the notes. " }));
+		expect(res.status).toBe(200);
+		await running.done;
+		const saved = await readReview(reviewsDir, review.id);
+		expect(saved?.result?.comment).toBe("Mostly fine.\nSee the notes.");
+		expect(saved?.result?.notes.map((n) => [n.path, n.status, n.comment])).toEqual([
+			["notes/A.md", "applied", "Keep it short."], ["notes/B.md", "rejected", undefined], ["notes/New.md", "applied", "Why a new note?"],
+		]);
+	});
+
+	it("refuses a comment over its cap, or of the wrong shape, and writes nothing", async () => {
+		const { request, prefix, json, load, backend } = await setup();
+		const { loadId } = await load();
+		const send = (extra: object) => request(`${prefix}confirm`, json({ loadId, finals: FINALS, ...extra }));
+		expect((await send({ comments: ["x".repeat(2001), "", ""] })).body).toBe("The comment on notes/A.md is over 2000 characters. Nothing was written.");
+		expect((await send({ comment: "x".repeat(4001) })).status).toBe(400);
+		expect((await send({ comments: ["", ""] })).status).toBe(400);
+		expect((await send({ comment: 3 })).status).toBe(400);
+		expect((await send({ comments: ["x".repeat(2000), "", ""], comment: "y".repeat(4000) })).status).toBe(200);
+		expect(backend.writes.map((w) => w.path)).toEqual(["notes/A.md", "notes/New.md"]);
+	});
+
+	it("keeps the review's comment on Discard", async () => {
+		const { request, prefix, json, load, reviewsDir, review, running } = await setup();
+		const { loadId } = await load();
+		expect((await request(`${prefix}discard`, json({ loadId, comment: "Not now." }))).status).toBe(200);
+		await running.done;
+		expect((await readReview(reviewsDir, review.id))?.discarded).toMatchObject({ by: "page", comment: "Not now." });
+	});
+});

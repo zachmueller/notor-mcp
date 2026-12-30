@@ -253,3 +253,55 @@ describe("get_review_result: moves", () => {
 		);
 	});
 });
+
+describe("get_review_result: comments", () => {
+	it("gives the review's comment first and each note's under its line, quoted, with one hint", async () => {
+		const { submit, get, reviews } = await setup();
+		const review = await submit();
+		await saveReview(reviews.dir, {
+			...review, status: "confirmed",
+			result: {
+				confirmedAt: "2026-12-30T10:00:00.000Z", comment: "Good overall.\n- not a note line",
+				notes: [
+					{ path: "notes/A.md", status: "rejected", comment: "Wrong section." },
+					{ path: "notes/New.md", status: "applied" },
+				],
+			},
+		});
+		const r = await get(review.id);
+		expect(r.blocks[0]).toBe(
+			`Review ${review.id} was confirmed by the user at 2026-12-30T10:00:00.000Z.\n` +
+				"The user's comment on the whole review:\n> Good overall.\n> - not a note line\n" +
+				"2 notes:\n- notes/A.md: rejected, nothing written\n    The user's comment on this note:\n    > Wrong section.\n- notes/New.md: applied as proposed",
+		);
+		expect(r.blocks.at(-1)).toMatch(/\[notor-mcp\] comments: these are the user's own words on this review\. Follow what they ask for\.$/);
+	});
+
+	it("keeps every comment when the diffs don't fit: the diffs give way", async () => {
+		const { submit, get, reviews } = await setup();
+		const review = await submit();
+		const long = "c".repeat(2000);
+		const diff = Array.from({ length: 3000 }, (_, i) => `+line ${i}`).join("\n");
+		await saveReview(reviews.dir, {
+			...review, status: "confirmed",
+			result: { confirmedAt: "t", comment: "r".repeat(4000), notes: [{ path: "notes/A.md", status: "modified", diff, comment: long }, { path: "notes/New.md", status: "applied", comment: long }] },
+		});
+		const r = await get(review.id);
+		expect(r.blocks[0]).toContain(`> ${"r".repeat(4000)}`);
+		expect((r.blocks[0] ?? "").split(`> ${long}`).length).toBe(3);
+		expect(r.blocks.join("\n").length).toBeLessThan(REVIEW_RESULT_MAX_CHARS + 1000);
+		expect(r.blocks.at(-1)).toMatch(/The diff for notes\/A\.md was cut after/);
+	});
+
+	it("gives the comment of a discarded review", async () => {
+		const { submit, get, reviews } = await setup();
+		const review = await submit();
+		await saveReview(reviews.dir, { ...review, status: "discarded", discarded: { at: "2026-12-30T11:00:00.000Z", by: "page", comment: "Not now." } });
+		const r = await get(review.id);
+		expect(r.blocks[0]).toBe(
+			`Review ${review.id} was discarded by the user at 2026-12-30T11:00:00.000Z, on the review page. Nothing in it was written.\n` +
+				"The user's comment on the review:\n> Not now.\n2 notes:\n- notes/A.md\n- notes/New.md (new note)",
+		);
+		expect(r.blocks.at(-1)).toMatch(/comments: these are the user's own words/);
+	});
+});

@@ -13,7 +13,8 @@ review step for anything outside the folders you trust it with.
 > pending reviews. `move_note` moves a note at once when it and its new path are both
 > under approved paths, and stages any other move for the same review, where each move
 > can be kept or rejected on its own; Obsidian rewrites the links to a moved note across
-> the vault.
+> the vault. The page takes a comment per note and one for the whole review, and
+> `get_review_result` returns them.
 
 ## Idea
 

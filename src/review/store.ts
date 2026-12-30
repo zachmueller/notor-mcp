@@ -66,6 +66,8 @@ export interface NoteResult {
 	moveOnly?: boolean;
 	/** What happened to the note's proposed move, when it had one. */
 	move?: MoveOutcome;
+	/** The reviewer's comment on this note, when there is one (step 7). */
+	comment?: string;
 }
 
 /** A proposed move at Confirm: its own `applied` / `rejected` / `failed`. */
@@ -85,7 +87,13 @@ export interface MoveOutcome {
 export interface ReviewResult {
 	confirmedAt: string;
 	notes: NoteResult[];
+	/** The reviewer's comment on the whole review, when there is one (step 7). */
+	comment?: string;
 }
+
+/** The longest comment on one note, and on a whole review (decided 2026-12-30). */
+export const NOTE_COMMENT_MAX = 2_000;
+export const REVIEW_COMMENT_MAX = 4_000;
 
 export type ReviewStatus = "pending" | "confirmed" | "discarded";
 
@@ -93,6 +101,8 @@ export type ReviewStatus = "pending" | "confirmed" | "discarded";
 export interface Discarded {
 	at: string;
 	by: "page" | "command";
+	/** The reviewer's comment on the whole review, given on the page. */
+	comment?: string;
 }
 
 export interface Review {
@@ -249,11 +259,12 @@ export async function discardReview(
 	id: string,
 	by: Discarded["by"],
 	now: Date = new Date(),
+	comment?: string,
 ): Promise<{ status: "discarded"; review: Review } | { status: "missing" } | { status: "not-pending"; review: Review }> {
 	const review = await readReview(dir, id);
 	if (review === null) return { status: "missing" };
 	if (review.status !== "pending") return { status: "not-pending", review };
-	const discarded: Review = { ...review, status: "discarded", discarded: { at: now.toISOString(), by } };
+	const discarded: Review = { ...review, status: "discarded", discarded: { at: now.toISOString(), by, ...(comment ? { comment } : {}) } };
 	await saveReview(dir, discarded);
 	return { status: "discarded", review: discarded };
 }

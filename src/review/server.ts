@@ -22,7 +22,11 @@
 //   POST confirm           {loadId, finals: string[], moves?: boolean[]}: write, move
 //                          (`moves[i]` false rejects note i's move), save the result,
 //                          finish
-//   POST discard           {loadId}: mark the review discarded, write nothing, finish
+//   POST discard           {loadId, comment?}: mark the review discarded, write nothing,
+//                          finish
+//
+// Confirm also takes `comments` (one per note, "" for none) and `comment` (on the whole
+// review), plain text, at most 2,000 and 4,000 characters; they go into the result.
 //   POST heartbeat         {loadId}: the page is still open (every 15 s)
 //   POST closing           {loadId}: the page is going away (closed, reloaded, navigated)
 //
@@ -45,7 +49,9 @@ import { fileURLToPath } from "node:url";
 import { BackendError } from "../backend/types.js";
 import { confirmMoves, confirmNotes, loadNotes, unresolved, type ConfirmDeps, type LoadedNote } from "./confirm.js";
 import { MARKER_DISK, MARKER_PROPOSED } from "./merge.js";
-import { discardReview, readReview, saveReview, type NoteResult, type Review } from "./store.js";
+import {
+	discardReview, NOTE_COMMENT_MAX, readReview, REVIEW_COMMENT_MAX, saveReview, type NoteResult, type Review,
+} from "./store.js";
 
 export const REVIEW_HOST = "127.0.0.1";
 
@@ -275,7 +281,8 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 		}
 		// The page blocks Confirm while a note has an opening or closing marker line.
 		const markers = { disk: MARKER_DISK, proposed: MARKER_PROPOSED };
-		return { id: review.id, createdAt: review.createdAt, loadId, markers, notes };
+		const limits = { noteComment: NOTE_COMMENT_MAX, reviewComment: REVIEW_COMMENT_MAX };
+		return { id: review.id, createdAt: review.createdAt, loadId, markers, limits, notes };
 	}
 
 	/** What the page shows about a proposed move. Read errors are shown, not thrown. */
@@ -341,11 +348,12 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 	}
 
 	async function discard(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-		await postBody(req);
+		const { body } = await postBody(req);
+		const comment = reviewComment(body["comment"]);
 		await claim();
 		let outcome: Awaited<ReturnType<typeof discardReview>>;
 		try {
-			outcome = await discardReview(reviewsDir, review.id, "page");
+			outcome = await discardReview(reviewsDir, review.id, "page", new Date(), comment);
 		} finally {
 			busy = false;
 		}
@@ -361,6 +369,13 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 		if (!Array.isArray(finals) || finals.length !== loaded.length || !finals.every((f) => typeof f === "string")) {
 			throw new HttpError(400, `Expected "finals": one string per note (${loaded.length}).`);
 		}
+		const comment = reviewComment(body["comment"]);
+		const comments = body["comments"] ?? loaded.map(() => "");
+		if (!Array.isArray(comments) || comments.length !== loaded.length || !comments.every((c) => typeof c === "string")) {
+			throw new HttpError(400, `Expected "comments": one string per note (${loaded.length}).`);
+		}
+		const tooLong = comments.findIndex((c) => (c as string).length > NOTE_COMMENT_MAX);
+		if (tooLong >= 0) throw new HttpError(400, `The comment on ${loaded[tooLong]?.note.path} is over ${NOTE_COMMENT_MAX} characters. Nothing was written.`);
 		// Undecided means kept, as for a chunk.
 		const moves = body["moves"] ?? loaded.map(() => true);
 		if (!Array.isArray(moves) || moves.length !== loaded.length || !moves.every((m) => typeof m === "boolean")) {
@@ -380,7 +395,15 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 			busy = false;
 			throw e;
 		}
-		const confirmed: Review = { ...review, status: "confirmed", result: { confirmedAt: new Date().toISOString(), notes: results } };
+		for (const [i, r] of results.entries()) {
+			const c = cleanComment(comments[i] as string);
+			if (c) r.comment = c;
+		}
+		const confirmed: Review = {
+			...review,
+			status: "confirmed",
+			result: { confirmedAt: new Date().toISOString(), notes: results, ...(comment ? { comment } : {}) },
+		};
 		let saveError: string | null = null;
 		try {
 			await saveReview(reviewsDir, confirmed);
@@ -420,6 +443,20 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 				server.closeAllConnections();
 			}),
 	};
+}
+
+/** A comment as it is kept: trailing whitespace off, and nothing when that leaves it empty. */
+const cleanComment = (c: string): string | undefined => {
+	const t = c.replace(/\s+$/, "");
+	return t.trim() === "" ? undefined : t;
+};
+
+/** The review comment of a Confirm or Discard body, checked. */
+function reviewComment(raw: unknown): string | undefined {
+	if (raw === undefined) return undefined;
+	if (typeof raw !== "string") throw new HttpError(400, `Expected "comment" to be a string.`);
+	if (raw.length > REVIEW_COMMENT_MAX) throw new HttpError(400, `The comment on the review is over ${REVIEW_COMMENT_MAX} characters. Nothing was done.`);
+	return cleanComment(raw);
 }
 
 async function readBody(req: http.IncomingMessage, max: number): Promise<string> {

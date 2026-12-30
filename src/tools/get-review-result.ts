@@ -78,10 +78,15 @@ async function pending(ctx: ToolContext, review: Review): Promise<ToolResult> {
 function discarded(review: Review): ToolResult {
 	const how = review.discarded?.by === "command" ? "from the command line" : "on the review page";
 	const list = review.notes.map((n) => `- ${n.path}${noteMarks(n)}`);
+	const comment = review.discarded?.comment;
 	return ok(
 		`Review ${review.id} was discarded by the user at ${review.discarded?.at ?? "an unknown time"}, ${how}. ` +
-			`Nothing in it was written. ${plural(review.notes.length, "note")}:\n${list.join("\n")}`,
-		notice(["discarded: the user dropped the whole review. Do not stage these edits again unless the user asks."]),
+			`Nothing in it was written.${comment ? `\nThe user's comment on the review:\n${quoted(comment, "")}\n` : " "}` +
+			`${plural(review.notes.length, "note")}:\n${list.join("\n")}`,
+		notice([
+			"discarded: the user dropped the whole review. Do not stage these edits again unless the user asks.",
+			...(comment ? [COMMENT_HINT] : []),
+		]),
 	);
 }
 
@@ -109,9 +114,17 @@ const MOVE_HINTS: Record<NonNullable<NoteResult["move"]>["status"], string> = {
 	failed: "move failed: the note is still at its old path. Check both paths with read_note, and ask the user whether to stage the move again.",
 };
 
+/** A comment, quoted line by line under `indent`, so it can't be read as part of the list. */
+const quoted = (comment: string, indent: string) => comment.split("\n").map((l) => `${indent}> ${l}`).join("\n");
+
 function noteLine(n: NoteResult): string {
-	return n.move ? `${contentLine(n)}\n${moveLine(n.move)}` : contentLine(n);
+	const lines = [contentLine(n)];
+	if (n.move) lines.push(moveLine(n.move));
+	if (n.comment) lines.push("    The user's comment on this note:", quoted(n.comment, "    "));
+	return lines.join("\n");
 }
+
+const COMMENT_HINT = "comments: these are the user's own words on this review. Follow what they ask for.";
 
 function contentLine(n: NoteResult): string {
 	const warning = n.warning ? ` (${n.warning})` : "";
@@ -143,13 +156,16 @@ const REBASED_HINT =
 
 function confirmed(review: Review, result: ReviewResult): ToolResult {
 	const results = result.notes;
+	// Comments are part of the head, which is never cut: diffs give way first (decided 2026-12-30).
+	const overall = result.comment ? `\nThe user's comment on the whole review:\n${quoted(result.comment, "")}\n` : " ";
 	const head =
-		`Review ${review.id} was confirmed by the user at ${result.confirmedAt}. ` +
+		`Review ${review.id} was confirmed by the user at ${result.confirmedAt}.${overall}` +
 		`${plural(results.length, "note")}:\n${results.map(noteLine).join("\n")}`;
 	const statuses = (["applied", "modified", "rejected", "failed"] as const).filter((s) => results.some((n) => n.status === s && !n.moveOnly));
 	const hints = statuses.map((s) => HINTS[s]);
 	if (results.some((n) => n.rebased)) hints.push(REBASED_HINT);
 	for (const s of ["applied", "rejected", "failed"] as const) if (results.some((n) => n.move?.status === s)) hints.push(MOVE_HINTS[s]);
+	if (result.comment || results.some((n) => n.comment)) hints.push(COMMENT_HINT);
 
 	// Diffs share what is left of the budget, in order. A cut is reported in the notice.
 	const diffs: string[] = [];
