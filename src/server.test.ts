@@ -131,6 +131,7 @@ describe("the MCP server", () => {
 		expect(instructions).toMatch(/a later notor-mcp response says so\. Then call get_review_result once with its id/);
 		expect(instructions).toContain("Don't poll it");
 		expect(instructions).toContain("never open, confirm or discard a review yourself");
+		expect(instructions).toContain("get_note_context, with your working directory as cwd");
 		expect(instructions).toContain('move_note applies at once when the note and its new path are both under "ai/"; any other move is STAGED');
 	});
 

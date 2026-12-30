@@ -50,6 +50,9 @@ The server reads `~/.notor-mcp/config.json`, or the file named by `--config <pat
   "obsidianBin": "/Applications/Obsidian.app/Contents/MacOS/obsidian-cli",
   "autoApprovePaths": ["ai/"],         // writes here apply at once; elsewhere they are staged
   "excludePaths": [],                  // folders the server acts as if do not exist
+  "repoNotes": {                       // for get_note_context: repo (or a folder of repos) -> notes
+    "~/code/my-project": ["ai/my-project/", "ai/My project design.md"]
+  },
   "changeLog": "~/.notor-mcp/changes.jsonl",
   "reviewsDir": "~/.notor-mcp/reviews",
   "review": { "openBrowser": true }    // open the review page when a batch is submitted
@@ -60,11 +63,37 @@ A submitted batch is saved as `<reviewsDir>/<id>.json` and served by a separate
 process on `127.0.0.1`. `notor-mcp review <id>` (that is,
 `node dist/index.js review <id>`) serves a pending review again.
 
-Register it in Claude Code with:
+A `repoNotes` key matches a repository's root or a folder above it, so one key for a
+workspace folder covers every repository inside it, and a git worktree maps like its
+main checkout.
+
+## Claude Code setup
+
+Register the server at user scope:
 
 ```sh
 claude mcp add --scope user notor-mcp -- node /path/to/notor-mcp/dist/index.js
 ```
+
+In `~/.claude/settings.json`, let its tools run without a prompt, and deny Claude Code's
+built-in file edits on the vault, so notor-mcp is the only way to change it:
+
+```jsonc
+{
+  "permissions": {
+    "allow": ["mcp__notor-mcp"],
+    "deny": ["Edit(//absolute/path/to/my-vault/**)"]
+  }
+}
+```
+
+Then copy the two files in [`claude/`](claude/):
+
+- [`claude/CLAUDE-snippet.md`](claude/CLAUDE-snippet.md) into `~/.claude/CLAUDE.md`: when
+  to keep the notes up to date, and how.
+- [`claude/commands/sync-notes.md`](claude/commands/sync-notes.md) into
+  `~/.claude/commands/`: `/sync-notes [focus]` brings the notes of the current
+  repository up to date with the session.
 
 ## Development
 

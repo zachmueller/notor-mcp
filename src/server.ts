@@ -48,6 +48,7 @@ export function serverInstructions(autoApprovePaths: readonly string[]): string 
 	const approved = autoApprovePaths.length > 0 ? autoApprovePaths.map((p) => `"${p}"`).join(", ") : "(none)";
 	return [
 		"notor-mcp is the only way to change notes in the user's Obsidian vault.",
+		"- get_note_context, with your working directory as cwd, says which notes belong to the repository you are working in.",
 		`- Writes (write_note, replace_in_note, update_frontmatter) under ${approved} apply at once. Writes to any other note are STAGED: they are NOT applied, nothing is written to the vault, and the result says "NOT applied". A staged edit is not done until the user confirms it.`,
 		`- move_note applies at once when the note and its new path are both under ${approved}; any other move is STAGED like an edit, and the note keeps its old path until the user confirms it. Obsidian rewrites the links to a moved note across the vault.`,
 		"- When the staged edits are ready, call submit_for_review. The user then reviews them in the browser and decides what is written. Staged edits that are not submitted are lost when the MCP restarts.",
