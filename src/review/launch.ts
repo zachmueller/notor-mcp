@@ -13,6 +13,8 @@
 
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import type { Logger } from "../log.js";
+import { pruneReviews, pruneSummary } from "./prune.js";
 import { readServing, servingFile } from "./store.js";
 
 /** dist/index.js (or src/index.ts under a test runner). */
@@ -43,6 +45,8 @@ export interface ReviewLauncher {
 	command(id: string): string;
 	/** The shell command that discards a pending review without opening it. */
 	discardCommand(id: string): string;
+	/** Remove old finished reviews and leftovers from the folder. Never throws. */
+	prune(): Promise<void>;
 }
 
 type Spawn = (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
@@ -57,6 +61,7 @@ export interface ProcessLauncherOptions {
 	entry?: string;
 	spawn?: Spawn;
 	waitMs?: number;
+	log?: Logger;
 }
 
 /** A placeholder for a review id in a command shown as a template. Left unquoted. */
@@ -79,6 +84,7 @@ export class ProcessReviewLauncher implements ReviewLauncher {
 	private readonly entry: string;
 	private readonly spawn: Spawn;
 	private readonly waitMs: number;
+	private readonly log: Logger;
 
 	constructor(options: ProcessLauncherOptions) {
 		this.dir = options.dir;
@@ -89,6 +95,16 @@ export class ProcessReviewLauncher implements ReviewLauncher {
 		this.entry = options.entry ?? ENTRY;
 		this.spawn = options.spawn ?? nodeSpawn;
 		this.waitMs = options.waitMs ?? LAUNCH_WAIT_MS;
+		this.log = options.log ?? (() => {});
+	}
+
+	async prune(): Promise<void> {
+		try {
+			const summary = pruneSummary(await pruneReviews(this.dir));
+			if (summary) this.log(`${summary} in ${this.dir}`);
+		} catch (e) {
+			this.log(`could not prune ${this.dir}: ${(e as Error).message}`);
+		}
 	}
 
 	servingFile(id: string): string {
@@ -159,5 +175,12 @@ export class RecordingReviewLauncher implements ReviewLauncher {
 
 	discardCommand(id: string): string {
 		return `notor-mcp review --discard ${id}`;
+	}
+
+	/** How many times `prune` was called. */
+	pruned = 0;
+
+	async prune(): Promise<void> {
+		this.pruned++;
 	}
 }

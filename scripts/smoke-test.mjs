@@ -768,6 +768,96 @@ async function heldChecks({ call }) {
 	}
 }
 
+async function heartbeatChecks({ call }) {
+	let r;
+	const reviewsDir = baseConfig.reviewsDir;
+	await call("update_frontmatter", { path: `${S}/Fm`, set: { status: "heartbeat" } });
+	r = await call("submit_for_review", {});
+	const id = /^Submitted for review as (r-[0-9a-z]{4})/.exec(r.blocks[0])?.[1];
+	const serving = id ? JSON.parse(await fs.readFile(path.join(reviewsDir, `${id}.serving.json`), "utf8")) : null;
+	if (!id || !serving) {
+		check("a review is submitted for the heartbeat checks", false, j(r.blocks));
+		return;
+	}
+	const post = (route, body) =>
+		httpRequest(`${serving.url}${route}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: j(body) });
+	try {
+		// The page loads, says it is closing, and then a heartbeat arrives (a reload or a
+		// second tab): the process must still be there a minute after the closing.
+		const { loadId } = JSON.parse((await httpRequest(`${serving.url}review.json`)).body);
+		const t0 = Date.now();
+		const closing = await post("closing", { loadId });
+		await sleep(30_000);
+		const beat = await post("heartbeat", { loadId });
+		await sleep(65_000 - (Date.now() - t0));
+		const aliveAfter = !pidGone(serving.pid);
+		check(
+			"a heartbeat after closing keeps the review process serving past the one-minute grace",
+			closing.status === 204 && beat.status === 204 && aliveAfter,
+			`${Math.round((Date.now() - t0) / 1000)} s after closing; alive: ${aliveAfter}`,
+		);
+
+		// Now the page is closed for good: the process exits about a minute later.
+		const t1 = Date.now();
+		await post("closing", { loadId });
+		await sleep(50_000);
+		const aliveAt50 = !pidGone(serving.pid);
+		await waitFor("the review process to exit after the page was closed", async () => pidGone(serving.pid), 25_000).catch(() => {});
+		const exitedAfter = Math.round((Date.now() - t1) / 1000);
+		const saved = JSON.parse(await fs.readFile(path.join(reviewsDir, `${id}.json`), "utf8"));
+		const servingLeft = await fs.access(path.join(reviewsDir, `${id}.serving.json`)).then(() => true, () => false);
+		check(
+			"about a minute after the page says it is closing, the review process exits, its serving record goes, and the review stays pending",
+			aliveAt50 && pidGone(serving.pid) && exitedAfter <= 70 && !servingLeft && saved.status === "pending",
+			`alive at 50 s: ${aliveAt50}; gone after ~${exitedAfter} s; status ${saved.status}`,
+		);
+		r = await call("get_review_result", { review_id: id });
+		check("get_review_result then says pending with its page not open", /is pending/.test(r.blocks[0]) && /Its page is not open\./.test(r.text), j(r.blocks[1]?.split("\n")[0]));
+	} finally {
+		if (!pidGone(serving.pid)) process.kill(serving.pid, "SIGTERM");
+		await reviewCli("--discard", id);
+		// This session watches the review: reading its result ends the notice, which would
+		// otherwise ride on every later response.
+		await call("get_review_result", { review_id: id });
+	}
+}
+
+async function pruneChecks() {
+	const reviewsDir = baseConfig.reviewsDir;
+	const DAY = 24 * 60 * 60 * 1000;
+	const at = (ms) => new Date(Date.now() - ms).toISOString();
+	const base = { version: 1, createdAt: at(30 * DAY), session: "s-smoke", vault, notes: [{ path: `${S}/x.md`, baseContent: "a", baseHash: null, proposedContent: "b" }] };
+	const files = {
+		"r-old1.json": { ...base, id: "r-old1", status: "confirmed", result: { confirmedAt: at(15 * DAY), notes: [] } },
+		"r-old2.json": { ...base, id: "r-old2", status: "discarded", result: null, discarded: { at: at(20 * DAY), by: "command" } },
+		"r-new1.json": { ...base, id: "r-new1", status: "confirmed", result: { confirmedAt: at(13 * DAY), notes: [] } },
+		"r-pend.json": { ...base, id: "r-pend", status: "pending", result: null, createdAt: at(100 * DAY) },
+		"r-pend.serving.json": { pid: 2 ** 30, url: "http://127.0.0.1:1/r/x/", startedAt: at(DAY) },
+	};
+	for (const [name, value] of Object.entries(files)) await fs.writeFile(path.join(reviewsDir, name), j(value), { mode: 0o600 });
+	const part = path.join(reviewsDir, ".r-old1.0123456789ab.part");
+	await fs.writeFile(part, "x");
+	await fs.utimes(part, new Date(Date.now() - 2 * DAY), new Date(Date.now() - 2 * DAY));
+	const has = (name) => fs.access(path.join(reviewsDir, name)).then(() => true, () => false);
+
+	const t0 = performance.now();
+	const fresh = await startServer(baseConfig);
+	try {
+		await waitFor("the new server to prune", async () => !(await has("r-old1.json")) && !(await has(path.basename(part))), 10_000).catch(() => {});
+		const ms = Math.round(performance.now() - t0);
+		const state = Object.fromEntries(await Promise.all([...Object.keys(files), path.basename(part)].map(async (n) => [n, await has(n)])));
+		check(
+			"a server start prunes finished reviews older than 14 days, a dead serving record and an old temp file, and keeps the rest",
+			j(state) === j({ "r-old1.json": false, "r-old2.json": false, "r-new1.json": true, "r-pend.json": true, "r-pend.serving.json": false, [path.basename(part)]: false }) &&
+				/pruned 2 finished reviews older than 14 days \(r-old1, r-old2\), 1 serving record of processes that are gone, 1 left-behind temp file/.test(fresh.stderr),
+			`${ms} ms; ${j(state)}`,
+		);
+	} finally {
+		await fresh.close();
+		for (const n of ["r-new1.json", "r-pend.json"]) await fs.rm(path.join(reviewsDir, n), { force: true });
+	}
+}
+
 async function writeChecks({ call }) {
 	let r;
 
@@ -1260,6 +1350,8 @@ try {
 	await stagingChecks(server);
 	await discardChecks(server);
 	await heldChecks(server);
+	await heartbeatChecks(server);
+	await pruneChecks();
 
 	// ── Many calls in a row: the hang must be survived every time ────────────────
 	{

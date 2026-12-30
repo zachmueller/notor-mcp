@@ -84,6 +84,8 @@ export async function run(ctx: ToolContext): Promise<ToolResult> {
 	}
 
 	ctx.writes.submitted.add(review.id);
+	// In the background: the submit never waits for it (decided 2026-12-30).
+	void ctx.reviews.prune();
 	const list = batch.map((o) => `- ${o.path}${o.baseContent === null ? " (new note)" : ""}`);
 	const head =
 		`Submitted for review as ${review.id}: ${batch.length} note${batch.length === 1 ? "" : "s"}. NOT applied yet: ` +

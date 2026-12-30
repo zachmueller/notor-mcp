@@ -51,6 +51,7 @@ async function main(): Promise<void> {
 		vault: config.vault,
 		configPath,
 		opensBrowser: config.review.openBrowser,
+		log,
 	});
 	const server = createServer(
 		{ backend, gate, log, writes, reviews },
@@ -61,6 +62,8 @@ async function main(): Promise<void> {
 	// Each tool call finds out for itself whether Obsidian can be reached.
 	await server.connect(new StdioServerTransport());
 	log(`serving vault "${config.vault}" (config: ${configPath}, session ${session})`);
+	// Old finished reviews go now, in the background, so the start never waits for it.
+	void reviews.prune();
 
 	const startup = await checkStartup({ bin: config.obsidianBin, vault: config.vault });
 	log(

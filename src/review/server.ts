@@ -20,6 +20,19 @@
 //   GET  review.json       the notes, read from disk now, with a `loadId`
 //   POST confirm           {loadId, finals: string[]}: write, save the result, finish
 //   POST discard           {loadId}: mark the review discarded, write nothing, finish
+//   POST heartbeat         {loadId}: the page is still open (every 15 s)
+//   POST closing           {loadId}: the page is going away (closed, reloaded, navigated)
+//
+// When the page is gone, the server says so through `idle` (design note: the process
+// exits "about a minute after the page is closed"; decided 2026-12-30). Browsers run a
+// background tab's timers only about once a minute, so a missed heartbeat alone can't
+// mean "closed":
+// - `closing`, then no heartbeat or load for `closeGraceMs` (60 s): closed. A reload
+//   or a second tab sends a heartbeat or a load in that time.
+// - no heartbeat or load for `silenceMs` (5 min): the tab or browser was killed.
+// - no page loaded within `firstLoadMs` (10 min) of the start: the browser never
+//   opened it.
+// Never while Confirm or Discard runs.
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -53,7 +66,30 @@ export interface ReviewServerOptions {
 	/** For tests. A fresh random token otherwise. */
 	token?: string;
 	maxConfirmBytes?: number;
+	/** How long the server waits before it reports the page gone. */
+	timing?: Partial<PageTiming>;
 }
+
+export interface PageTiming {
+	/** After `closing`, with no heartbeat or load since. */
+	closeGraceMs: number;
+	/** With no heartbeat or load at all. */
+	silenceMs: number;
+	/** With no page loaded since the start. */
+	firstLoadMs: number;
+	/** How often the server looks. */
+	checkEveryMs: number;
+}
+
+export const PAGE_TIMING: PageTiming = {
+	closeGraceMs: 60_000,
+	silenceMs: 5 * 60_000,
+	firstLoadMs: 10 * 60_000,
+	checkEveryMs: 1_000,
+};
+
+/** Why the server stopped waiting for a page. */
+export type IdleReason = "closed" | "silent" | "never-loaded";
 
 export interface RunningReview {
 	/** The page's URL, with the token. */
@@ -61,6 +97,8 @@ export interface RunningReview {
 	port: number;
 	/** Resolves with the confirmed or discarded review, after the response has been sent. */
 	done: Promise<Review>;
+	/** Resolves when no page is open any more (see the top of this file). Never after `done`. */
+	idle: Promise<IdleReason>;
 	close(): Promise<void>;
 }
 
@@ -105,8 +143,41 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 	const loads = new Map<string, LoadedNote[]>();
 	/** Confirm or Discard is running. */
 	let busy = false;
+	const timing: PageTiming = { ...PAGE_TIMING, ...options.timing };
+	const startedAt = Date.now();
+	/** The last load or heartbeat from any page, or null before the first load. */
+	let lastSign: number | null = null;
+	/** When a page last said it was going away, if nothing has been heard since. */
+	let closingAt: number | null = null;
+	let ended = false;
+	let reportIdle: (r: IdleReason) => void = () => {};
+	const idle = new Promise<IdleReason>((resolve) => { reportIdle = resolve; });
+	const alive = () => { lastSign = Date.now(); closingAt = null; };
+	const watch = setInterval(() => {
+		if (ended || busy) return;
+		const now = Date.now();
+		let reason: IdleReason | null = null;
+		if (lastSign === null) {
+			if (now - startedAt >= timing.firstLoadMs) reason = "never-loaded";
+		} else if (closingAt !== null && now - closingAt >= timing.closeGraceMs) {
+			reason = "closed";
+		} else if (now - lastSign >= timing.silenceMs) {
+			reason = "silent";
+		}
+		if (reason !== null) {
+			ended = true;
+			clearInterval(watch);
+			reportIdle(reason);
+		}
+	}, timing.checkEveryMs);
 	let finish: (r: Review) => void = () => {};
-	const done = new Promise<Review>((resolve) => { finish = resolve; });
+	const done = new Promise<Review>((resolve) => {
+		finish = (r) => {
+			ended = true;
+			clearInterval(watch);
+			resolve(r);
+		};
+	});
 
 	const server = http.createServer((req, res) => {
 		handle(req, res).catch((e: unknown) => {
@@ -145,6 +216,15 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 			await (name === "confirm" ? confirm(req, res) : discard(req, res));
 			return;
 		}
+		if (name === "heartbeat" || name === "closing") {
+			if (req.method !== "POST") throw new HttpError(405, "Use POST");
+			await postBody(req);
+			if (name === "heartbeat") alive();
+			else closingAt = Date.now();
+			res.writeHead(204, securityHeaders(null));
+			res.end();
+			return;
+		}
 		if (req.method !== "GET") throw new HttpError(405, "Use GET");
 		if (name === "review.json") {
 			await sendJson(res, 200, await pageData());
@@ -163,6 +243,7 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 		const loaded = await loadNotes(deps.backend, review);
 		const loadId = randomBytes(8).toString("hex");
 		loads.set(loadId, loaded);
+		alive();
 		const notes: PageNote[] = loaded.map(({ note, problem }) => ({
 			path: note.path,
 			original: originalOf(note),
@@ -260,7 +341,11 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 	}
 
 	await new Promise<void>((resolve, reject) => {
-		server.once("error", reject);
+		server.once("error", (e) => {
+			ended = true;
+			clearInterval(watch);
+			reject(e);
+		});
 		server.listen(0, REVIEW_HOST, () => resolve());
 	});
 	const port = (server.address() as { port: number }).port;
@@ -268,8 +353,11 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 		url: `${origin()}/r/${token}/`,
 		port,
 		done,
+		idle,
 		close: () =>
 			new Promise<void>((resolve) => {
+				ended = true;
+				clearInterval(watch);
 				server.close(() => resolve());
 				server.closeAllConnections();
 			}),

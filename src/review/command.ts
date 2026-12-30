@@ -11,10 +11,11 @@
 // started detached; what matters ends up in the review file. The list and the discard
 // are for a person to read, so they print to stdout: this command never speaks MCP.
 //
-// The served form exits on Confirm or Discard. Closing the tab leaves the process
-// running until `MAX_SERVE_MS` after it started (one hour, decided 2026-12-30; the
-// heartbeat exit is part 4 of step 6). The review stays pending, and the same command
-// opens it again.
+// The served form exits on Confirm or Discard, and when no page is open any more: about
+// a minute after the tab is closed, after five minutes without a heartbeat, or when no
+// page was loaded within ten minutes (see server.ts). There is no other limit (the
+// one-hour cap of step 5 was dropped, decided 2026-12-30). The review then stays
+// pending, and the same command opens it again.
 
 import { spawn } from "node:child_process";
 import { ObsidianCliBackend } from "../backend/obsidian-cli.js";
@@ -24,14 +25,17 @@ import { PathGate } from "../gate.js";
 import type { Logger } from "../log.js";
 import { ID_PLACEHOLDER, reviewCommand } from "./launch.js";
 import { describePending, describeUnreadable, pendingReviews } from "./list.js";
-import { startReviewServer } from "./server.js";
+import { startReviewServer, type IdleReason } from "./server.js";
 import { claimServing, discardReview, readReview, readServing, releaseServing, REVIEW_ID } from "./store.js";
-
-/** The longest a review process serves a page, counted from its start, if nobody confirms it. */
-export const MAX_SERVE_MS = 60 * 60 * 1000;
 
 const USAGE =
 	"usage: notor-mcp review [<id> | --discard <id>] [--config <path>]   (ids look like r-7k2f; with no id, lists the pending reviews)";
+
+const IDLE_LOG: Record<IdleReason, string> = {
+	closed: "its page was closed",
+	silent: "its page sent no heartbeat for five minutes",
+	"never-loaded": "no page was loaded within ten minutes",
+};
 
 /** Where the list and the discard report go: stdout, one line at a time. */
 export type Output = (line: string) => void;
@@ -120,15 +124,14 @@ export async function runReviewCommand(
 	log(`serving review ${id} (${review.notes.length} note${review.notes.length === 1 ? "" : "s"}) on 127.0.0.1:${running.port}`);
 	if (config.review.openBrowser) openBrowser(running.url, log);
 
-	let timer: NodeJS.Timeout | undefined;
 	const outcome = await Promise.race([
-		running.done.then((r) => r.status),
-		new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), MAX_SERVE_MS); }),
+		running.done.then((r) => ({ finished: r.status })),
+		running.idle.then((reason) => ({ idle: reason })),
 	]);
-	clearTimeout(timer);
 	await release();
 	await running.close();
-	log(outcome === "timeout" ? `review ${id} was not confirmed in time; it stays pending` : `review ${id} ${outcome}`);
+	if ("finished" in outcome) log(`review ${id} ${outcome.finished}`);
+	else log(`review ${id} stays pending: ${IDLE_LOG[outcome.idle]}; \`notor-mcp review ${id}\` opens it again`);
 	return 0;
 }
 

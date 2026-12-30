@@ -70,3 +70,26 @@ describe("ProcessReviewLauncher", () => {
 		expect(launcher.command("r-abcd")).toBe(`${process.execPath} /opt/notor-mcp/dist/index.js review r-abcd --config '/home/me/my config.json'`);
 	});
 });
+
+describe("ProcessReviewLauncher.prune", () => {
+	it("logs what it removed, and logs instead of throwing when the folder can't be read", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "notor-mcp-launch-prune-"));
+		try {
+			const dir = path.join(root, "reviews");
+			await fs.mkdir(dir);
+			await fs.writeFile(path.join(dir, "r-dead.serving.json"), JSON.stringify({ pid: 2 ** 30, url: "u", startedAt: "s" }));
+			const log: string[] = [];
+			const make = (d: string) => new ProcessReviewLauncher({ dir: d, session: "s", vault: "v", configPath: "/c.json", opensBrowser: false, log: (m) => log.push(m) });
+			await make(dir).prune();
+			await make(dir).prune();
+			const blocked = path.join(root, "file");
+			await fs.writeFile(blocked, "");
+			await make(path.join(blocked, "reviews")).prune();
+			expect(log).toHaveLength(2);
+			expect(log[0]).toBe(`pruned 1 serving record of processes that are gone in ${dir}`);
+			expect(log[1]).toMatch(/^could not prune .*: ENOTDIR/);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+});

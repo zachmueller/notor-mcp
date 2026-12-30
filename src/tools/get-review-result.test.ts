@@ -176,7 +176,10 @@ describe("get_review_result", () => {
 	it("refuses an id that is not one, a review that is not there, one for another vault, and a damaged file", async () => {
 		const { submit, get, reviews } = await setup();
 		expect(await get("../x")).toEqual({ blocks: ['"../x" is not a review id. Review ids look like r-7k2f.'], isError: true });
-		expect(await get("r-zzzz")).toEqual({ blocks: [`There is no review r-zzzz in ${reviews.dir}.`], isError: true });
+		expect(await get("r-zzzz")).toEqual({
+			blocks: [`There is no review r-zzzz in ${reviews.dir}. Confirmed and discarded reviews are removed 14 days after they were finished.`],
+			isError: true,
+		});
 		const other = await submit({ vault: "other-vault" });
 		expect(await get(other.id)).toEqual({
 			blocks: [`Review ${other.id} is for the vault "other-vault", and this server serves "test-vault".`],

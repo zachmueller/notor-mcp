@@ -4,7 +4,12 @@
 //
 // It loads the notes from `review.json`, shows one merge view per note, and at Confirm
 // posts each editor's text. Discard takes two clicks (the first one arms it for a few
-// seconds) and posts only the page load's id. Text from the vault only ever goes into the editors and
+// seconds) and posts only the page load's id.
+//
+// While it is open, the page sends a heartbeat every 15 s, and `closing` when it goes
+// away, so the review process can exit about a minute after the tab is closed. When a
+// heartbeat can't reach the process, the process is gone: the page says so and can no
+// longer confirm or discard. Text from the vault only ever goes into the editors and
 // into `textContent`, never into HTML.
 
 /* global NotorReview */
@@ -26,7 +31,53 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 let reviews = [];
 let loadId = null;
+let reviewId = null;
 let done = false;
+let heartbeat = null;
+const HEARTBEAT_MS = 15_000;
+
+const post = (route, body, extra = {}) =>
+	fetch(route, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), ...extra });
+
+function startHeartbeat() {
+	heartbeat = setInterval(async () => {
+		try {
+			await post("heartbeat", { loadId });
+		} catch {
+			// The request did not reach the server: the review process has exited.
+			gone();
+		}
+	}, HEARTBEAT_MS);
+}
+
+/**
+ * The review process is gone: nothing more can be done on this page. After a lost
+ * heartbeat nothing was written. After a Confirm that could not reach the process, it
+ * is not known whether the process wrote anything before it went.
+ */
+function gone(duringConfirm = false) {
+	if (done) return;
+	finishPage();
+	resultEl.hidden = false;
+	resultEl.replaceChildren(
+		duringConfirm
+			? el("h2", { textContent: "The review process could not be reached, so it is not known whether anything was written." })
+			: el("h2", { textContent: "This review is no longer served. Nothing was written." }),
+		el("p", {
+			textContent: duringConfirm
+				? `notor-mcp review ${reviewId} says whether it was confirmed, and otherwise opens it again.`
+				: `It is still pending. To open it again, run: notor-mcp review ${reviewId}`,
+		}),
+	);
+	resultEl.scrollIntoView();
+}
+
+/** A request that never got an HTTP answer: fetch rejects with a TypeError. */
+const unreachable = (e) => e instanceof TypeError;
+
+addEventListener("pagehide", () => {
+	if (loadId && !done) post("closing", { loadId }, { keepalive: true }).catch(() => {});
+});
 
 function refresh() {
 	if (done) return;
@@ -46,6 +97,7 @@ function refresh() {
 function render(data) {
 	document.getElementById("title").textContent = `notor-mcp review ${data.id}`;
 	document.title = `Review ${data.id}`;
+	reviewId = data.id;
 	statusEl.textContent = `${plural(data.notes.length, "note", "notes")}, submitted ${new Date(data.createdAt).toLocaleString()}`;
 	loadId = data.loadId;
 	reviews = data.notes.map((note) => {
@@ -75,11 +127,13 @@ function render(data) {
 	confirmBtn.disabled = false;
 	discardBtn.disabled = false;
 	refresh();
+	startHeartbeat();
 }
 
 /** After Confirm or Discard: nothing on the page can change any more. */
 function finishPage() {
 	done = true;
+	clearInterval(heartbeat);
 	for (const r of reviews) { r.api.freeze(); r.rejectBtn.disabled = true; }
 	confirmBtn.disabled = true;
 	discardBtn.disabled = true;
@@ -123,11 +177,7 @@ discardBtn.addEventListener("click", async () => {
 	confirmBtn.disabled = true;
 	statusEl.textContent = "Discarding…";
 	try {
-		const res = await fetch("discard", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ loadId }),
-		});
+		const res = await post("discard", { loadId });
 		if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
 		finishPage();
 		discardBtn.textContent = "Discarded";
@@ -138,6 +188,7 @@ discardBtn.addEventListener("click", async () => {
 		resultEl.scrollIntoView();
 	} catch (e) {
 		statusEl.textContent = "";
+		if (unreachable(e)) return gone(true);
 		statusEl.append(el("span", { className: "error", textContent: `Discard failed: ${e.message}` }));
 		discardBtn.disabled = false;
 		confirmBtn.disabled = false;
@@ -150,11 +201,7 @@ confirmBtn.addEventListener("click", async () => {
 	discardBtn.disabled = true;
 	statusEl.textContent = "Writing…";
 	try {
-		const res = await fetch("confirm", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ loadId, finals: reviews.map((r) => r.api.getDoc()) }),
-		});
+		const res = await post("confirm", { loadId, finals: reviews.map((r) => r.api.getDoc()) });
 		if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
 		const body = await res.json();
 		finishPage();
@@ -162,6 +209,7 @@ confirmBtn.addEventListener("click", async () => {
 		showResult(body);
 	} catch (e) {
 		statusEl.textContent = "";
+		if (unreachable(e)) return gone(true);
 		statusEl.append(el("span", { className: "error", textContent: `Confirm failed: ${e.message}` }));
 		confirmBtn.disabled = false;
 		discardBtn.disabled = false;

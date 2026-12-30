@@ -40,7 +40,9 @@ export async function run(ctx: ToolContext, args: Args): Promise<ToolResult> {
 		if (e instanceof ReviewFileError) return fail(`Review ${id} could not be read: ${e.message}`);
 		throw e;
 	}
-	if (review === null) return fail(`There is no review ${id} in ${ctx.reviews.dir}.`);
+	if (review === null) {
+		return fail(`There is no review ${id} in ${ctx.reviews.dir}. Confirmed and discarded reviews are removed 14 days after they were finished.`);
+	}
 	if (review.vault !== ctx.reviews.vault) {
 		return fail(`Review ${id} is for the vault "${review.vault}", and this server serves "${ctx.reviews.vault}".`);
 	}

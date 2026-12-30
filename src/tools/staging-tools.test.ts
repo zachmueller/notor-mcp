@@ -328,6 +328,7 @@ describe("submit_for_review", () => {
 		);
 		expect(r.blocks.join("")).not.toMatch(/ask the user how it went/);
 		expect(reviews.launched).toEqual([id]);
+		expect(reviews.pruned).toBe(1);
 		expect(ctx.writes.staging.size).toBe(0);
 		expect(ctx.writes.submitted.size).toBe(1);
 

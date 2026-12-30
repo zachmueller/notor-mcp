@@ -9,7 +9,7 @@ import { BackendError } from "../backend/types.js";
 import { MemoryChangeLog } from "../change-log.js";
 import { PathGate } from "../gate.js";
 import { parsePrefix } from "../paths.js";
-import { startReviewServer, type RunningReview } from "./server.js";
+import { startReviewServer, type IdleReason, type PageTiming, type RunningReview } from "./server.js";
 import { createReview, discardReview, readReview, type Review } from "./store.js";
 
 // The review server over real HTTP on loopback, without a browser.
@@ -21,7 +21,7 @@ afterEach(async () => {
 
 const TOKEN = "t".repeat(32);
 
-async function setup(options: { maxConfirmBytes?: number } = {}) {
+async function setup(options: { maxConfirmBytes?: number; timing?: Partial<PageTiming> } = {}) {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "notor-mcp-review-server-test-"));
 	cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
 	const reviewsDir = path.join(root, "reviews");
@@ -236,6 +236,71 @@ describe("the review server", () => {
 		const saved = await readReview(reviewsDir, review.id);
 		expect(saved?.status).toBe(c.status === 200 ? "confirmed" : "discarded");
 		expect(backend.writes.length > 0).toBe(c.status === 200);
+	});
+
+	it("takes heartbeat and closing only as JSON POSTs for a page it served, and answers 204", async () => {
+		const { request, prefix, json, load } = await setup();
+		const { loadId } = await load();
+		for (const route of ["heartbeat", "closing"]) {
+			expect((await request(`${prefix}${route}`)).status).toBe(405);
+			expect((await request(`${prefix}${route}`, { ...json({ loadId }), headers: { "Content-Type": "text/plain" } })).status).toBe(415);
+			expect((await request(`${prefix}${route}`, { ...json({ loadId }), headers: { "Content-Type": "application/json", Origin: "http://evil.example" } })).status).toBe(403);
+			expect((await request(`${prefix}${route}`, json({ loadId: "stale" }))).status).toBe(409);
+			expect((await request(`/r/${"x".repeat(32)}/${route}`, json({ loadId }))).status).toBe(404);
+			expect((await request(`${prefix}${route}`, json({ loadId }))).status).toBe(204);
+		}
+	});
+
+	describe("knowing when the page is gone", () => {
+		// Short timings, in real time.
+		const timing = { closeGraceMs: 150, silenceMs: 400, firstLoadMs: 250, checkEveryMs: 10 };
+		const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+		/** The idle reason, or "open" if there is none after `ms`. */
+		const within = (running: RunningReview, ms: number) =>
+			Promise.race([running.idle, sleep(ms).then(() => "open" as const)]) as Promise<IdleReason | "open">;
+
+		it("reports never-loaded when no page loads in time", async () => {
+			const { running } = await setup({ timing });
+			expect(await within(running, 150)).toBe("open");
+			expect(await within(running, 300)).toBe("never-loaded");
+		});
+
+		it("reports closed a grace period after closing, unless a heartbeat or a load comes in between", async () => {
+			const { running, request, prefix, json, load } = await setup({ timing });
+			const { loadId } = await load();
+			await request(`${prefix}closing`, json({ loadId }));
+			await sleep(60);
+			// A reload: the new page loads before the grace period ends.
+			const again = await load();
+			expect(await within(running, 200)).toBe("open");
+			await request(`${prefix}closing`, json({ loadId: again.loadId }));
+			expect(await within(running, 120)).toBe("open");
+			expect(await within(running, 200)).toBe("closed");
+		});
+
+		it("reports silent after a while with no heartbeat, and heartbeats keep it open", async () => {
+			const { running, request, prefix, json, load } = await setup({ timing });
+			const { loadId } = await load();
+			for (let i = 0; i < 6; i++) {
+				await sleep(100);
+				await request(`${prefix}heartbeat`, json({ loadId }));
+			}
+			expect(await within(running, 10)).toBe("open");
+			expect(await within(running, 600)).toBe("silent");
+		});
+
+		it("never reports idle once the review is confirmed", async () => {
+			const { running, request, prefix, json, load } = await setup({ timing });
+			const { loadId } = await load();
+			await request(`${prefix}confirm`, json({ loadId, finals: ["ONE\ntwo\nTHREE\n", "B\n", "# New\n"] }));
+			await running.done;
+			expect(await within(running, 700)).toBe("open");
+		});
+
+		it("waits by default a minute after closing, five minutes of silence, and ten minutes for the first load", async () => {
+			const { PAGE_TIMING } = await import("./server.js");
+			expect(PAGE_TIMING).toEqual({ closeGraceMs: 60_000, silenceMs: 300_000, firstLoadMs: 600_000, checkEveryMs: 1_000 });
+		});
 	});
 
 	it("refuses to serve a review that is not pending", async () => {
