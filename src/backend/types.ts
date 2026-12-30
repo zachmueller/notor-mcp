@@ -87,6 +87,38 @@ export type CreateResult =
 	/** A file or folder already exists at the path, ignoring case. */
 	| { status: "exists"; path: string };
 
+/**
+ * What a move did. Nothing was moved unless `status` is `moved`.
+ *
+ * A move runs in Obsidian, not in the CLI client, and is all or nothing: the note and
+ * every link to it, or neither (spike 08). When Obsidian left no result, the backend
+ * settles the outcome from the two paths and never runs the move again: then
+ * `rewritten` is null, because which links were rewritten is not known.
+ */
+export type MoveResult =
+	| {
+			status: "moved";
+			/** Files whose text Obsidian changed to follow the move, or null when not known. */
+			rewritten: string[] | null;
+			/**
+			 * Files that linked to the note and were not changed by the time the move returned
+			 * (a move that keeps the name changes no shortest-path link). A canvas is saved
+			 * again during the rename, so it is usually in `rewritten`, but it gets the new
+			 * path only about half a second after the move returns (spike 08).
+			 */
+			unchanged: string[];
+	  }
+	/** Obsidian's "Automatically update internal links" is off. A move would open a dialog. */
+	| { status: "links-setting-off" }
+	/** The index has no note at that exact path. */
+	| { status: "not-found" }
+	/** The destination is the source. */
+	| { status: "same-path" }
+	/** The destination differs from the source only in case: Obsidian refuses that rename. */
+	| { status: "case-only" }
+	/** A file or folder exists at the destination, ignoring case. */
+	| { status: "exists"; path: string };
+
 export interface VaultBackend {
 	/** Absolute path of the vault root on disk. */
 	vaultRoot(): Promise<string>;
@@ -139,6 +171,17 @@ export interface VaultBackend {
 	 * that exists in another case counts as existing.
 	 */
 	createNote(path: string, content: string): Promise<CreateResult>;
+
+	/**
+	 * Move or rename a note with Obsidian's own rename, which rewrites every link to it
+	 * across the vault. `from` must be the indexed path; `to` is used exactly as given
+	 * (a full path ending in `.md`), and its missing folders are created. Checks the
+	 * link setting in the app right before the rename.
+	 */
+	moveNote(from: string, to: string): Promise<MoveResult>;
+
+	/** Whether Obsidian's "Automatically update internal links" is on. */
+	linkUpdatesOn(): Promise<boolean>;
 }
 
 export type BackendErrorKind =
@@ -169,6 +212,11 @@ export type BackendErrorKind =
 	 * could not settle whether it happened.
 	 */
 	| "write-unknown"
+	/**
+	 * A move was sent, Obsidian did not confirm it, and the two paths do not say
+	 * whether it happened (both there, or neither).
+	 */
+	| "move-unknown"
 	/** The file or folder is not in the index. */
 	| "not-found"
 	/** The search pattern is not a valid regular expression. */

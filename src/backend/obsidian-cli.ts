@@ -21,10 +21,10 @@ import {
 } from "./cli-parse.js";
 import { obsidianProcessRunning } from "./app-process.js";
 import { runCli, type CliResult, type CliRunner } from "./cli-runner.js";
-import { APPLY, CREATE, fillSnippet, LIST, OUTLINKS, READ_NOTE, RESOLVE_LINKPATH, STAT } from "./snippets.js";
+import { APPLY, CREATE, fillSnippet, LINK_SETTING, LIST, MOVE, MOVE_STATE, OUTLINKS, READ_NOTE, RESOLVE_LINKPATH, STAT } from "./snippets.js";
 import {
-	BackendError, type ApplyResult, type CreateResult, type FileEntry, type FolderListing, type NoteContent,
-	type Outlinks, type PathStat, type SearchHit, type VaultBackend,
+	BackendError, type ApplyResult, type BackendErrorKind, type CreateResult, type FileEntry, type FolderListing,
+	type MoveResult, type NoteContent, type Outlinks, type PathStat, type SearchHit, type VaultBackend,
 } from "./types.js";
 import { silentLog, type Logger } from "../log.js";
 
@@ -43,6 +43,14 @@ export interface ObsidianCliOptions {
 	loadingRetryIntervalMs?: number;
 	/** Where temp files go. Never inside the vault. */
 	tmpDir?: string;
+	/**
+	 * How long a move may take before its outcome is settled from the two paths. Fixed,
+	 * not scaled by the number of backlinks: 614 of them take about 4.3 s (spike 08:
+	 * about 7 ms per rewritten file; decided 2026-12-30).
+	 */
+	moveTimeoutMs?: number;
+	/** Pause between looks for a move's result file after the client has gone. */
+	movePollMs?: number;
 	run?: CliRunner;
 	log?: Logger;
 	/** Is Obsidian's process running? Asked when the client says it cannot find Obsidian. */
@@ -57,6 +65,26 @@ interface Envelope {
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** A snippet's envelope from its result file, or null when there is none or it is not one. */
+async function readEnvelope(file: string): Promise<Envelope | null> {
+	try {
+		const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
+		if (typeof parsed === "object" && parsed !== null && typeof (parsed as Envelope).ok === "boolean") return parsed as Envelope;
+	} catch {
+		// No result file, or not JSON.
+	}
+	return null;
+}
+
+/**
+ * Answers after which the command certainly did not run: the client never reached
+ * Obsidian, or Obsidian refused it before running anything. Only these let a move be
+ * sent again.
+ */
+const NOT_RUN: readonly BackendErrorKind[] = ["obsidian-not-running", "cli-not-enabled", "vault-unknown", "vault-loading"];
+
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((s) => typeof s === "string");
 
 /**
  * Is a path below a folder, by whole segments? The CLI's `path=` filter is applied
@@ -109,6 +137,8 @@ export class ObsidianCliBackend implements VaultBackend {
 	private readonly loadingRetryMs: number;
 	private readonly loadingRetryIntervalMs: number;
 	private readonly tmpDir: string;
+	private readonly moveTimeoutMs: number;
+	private readonly movePollMs: number;
 	private readonly run: CliRunner;
 	private readonly log: Logger;
 	private readonly appRunning: (bin: string) => Promise<boolean>;
@@ -122,6 +152,8 @@ export class ObsidianCliBackend implements VaultBackend {
 		this.loadingRetryMs = options.loadingRetryMs ?? 8_000;
 		this.loadingRetryIntervalMs = options.loadingRetryIntervalMs ?? 300;
 		this.tmpDir = options.tmpDir ?? os.tmpdir();
+		this.moveTimeoutMs = options.moveTimeoutMs ?? 30_000;
+		this.movePollMs = options.movePollMs ?? 100;
 		this.run = options.run ?? runCli;
 		this.log = options.log ?? silentLog;
 		this.appRunning = options.appRunning ?? obsidianProcessRunning;
@@ -130,11 +162,11 @@ export class ObsidianCliBackend implements VaultBackend {
 	// ── Plumbing ───────────────────────────────────────────────────────────────────
 
 	/** One bounded CLI call. Throws `spawn-failed` when the binary cannot be started. */
-	private async exec(args: readonly string[]): Promise<CliResult> {
+	private async exec(args: readonly string[], timeoutMs = this.timeoutMs): Promise<CliResult> {
 		let result: CliResult;
 		try {
 			result = await this.run(this.bin, [`vault=${this.vault}`, ...args], {
-				timeoutMs: this.timeoutMs,
+				timeoutMs,
 				settleMs: this.settleMs,
 			});
 		} catch (e) {
@@ -214,15 +246,7 @@ export class ObsidianCliBackend implements VaultBackend {
 				const code = fillSnippet(snippet, all);
 				const result = await this.exec(["eval", `code=${code}`]);
 
-				let envelope: Envelope | null = null;
-				try {
-					const parsed: unknown = JSON.parse(await fs.readFile(out, "utf8"));
-					if (typeof parsed === "object" && parsed !== null && typeof (parsed as Envelope).ok === "boolean") {
-						envelope = parsed as Envelope;
-					}
-				} catch {
-					// No result file, or not JSON: handled below.
-				}
+				const envelope = await readEnvelope(out);
 				if (envelope === null) {
 					// Throws when the answer is one that any command can get.
 					classifyEvalWithoutResult(result, this.vault);
@@ -377,7 +401,6 @@ export class ObsidianCliBackend implements VaultBackend {
 			throw new BackendError("eval-failed", "Obsidian returned an unexpected result for a link lookup.");
 		}
 		const value = envelope.value as Partial<Outlinks> | undefined;
-		const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((s) => typeof s === "string");
 		if (!value || !strings(value.resolved) || !strings(value.unresolved)) {
 			throw new BackendError("eval-failed", "Obsidian returned an unexpected result for a link lookup.");
 		}
@@ -428,5 +451,119 @@ export class ObsidianCliBackend implements VaultBackend {
 		const existing = (envelope as { path?: unknown }).path;
 		if (envelope.error === "exists" && typeof existing === "string") return { status: "exists", path: existing };
 		throw new BackendError("eval-failed", "Obsidian returned an unexpected result for a create.");
+	}
+	async linkUpdatesOn(): Promise<boolean> {
+		const { envelope } = await this.evalSnippet(LINK_SETTING, {});
+		if (!envelope.ok || typeof envelope.value !== "boolean") {
+			throw new BackendError("eval-failed", "Obsidian returned an unexpected result for the link setting.");
+		}
+		return envelope.value;
+	}
+
+	/**
+	 * Move a note through the `MOVE` snippet. The move runs in Obsidian, so a client that
+	 * hangs or is killed says nothing about the outcome, and a second run would answer
+	 * "not found" if the first one worked (spike 08). So the move is sent again only
+	 * after an answer that means it never ran (a loading vault, say). Otherwise the
+	 * result file is awaited up to `moveTimeoutMs`, and without one the two paths decide.
+	 */
+	async moveNote(from: string, to: string): Promise<MoveResult> {
+		const started = Date.now();
+		const envelope = await this.whileLoading(() => this.sendMove(from, to, started));
+		if (envelope === null) return this.settleMove(from, to);
+
+		const unexpected = () => new BackendError("eval-failed", "Obsidian returned an unexpected result for a move.");
+		const e = envelope as Envelope & Record<string, unknown>;
+		if (envelope.ok) {
+			if (!strings(e["rewritten"]) || !strings(e["unchanged"])) throw unexpected();
+			if (strings(e["alsoModified"]) && e["alsoModified"].length > 0) {
+				this.log(`while ${from} was moved, Obsidian also saw changes to ${e["alsoModified"].length} other file(s) (not counted as link rewrites)`);
+			}
+			return { status: "moved", rewritten: e["rewritten"], unchanged: e["unchanged"] };
+		}
+		switch (envelope.error) {
+			case "links-setting-off":
+			case "not-found":
+			case "same-path":
+			case "case-only":
+				return { status: envelope.error };
+			case "exists":
+				if (typeof e["path"] === "string") return { status: "exists", path: e["path"] };
+				throw unexpected();
+			case "rename-failed": {
+				const reason = typeof envelope.message === "string" ? envelope.message : "unknown";
+				if (e["fromExists"] === true && e["toExists"] === false) {
+					throw new BackendError("cli-error", `Obsidian could not move ${from}: ${reason}. Nothing was moved.`);
+				}
+				throw new BackendError(
+					"move-unknown",
+					`Obsidian reported an error while moving ${from} to ${to} (${reason}). ${this.bothPaths(from, to, e["fromExists"] === true, e["toExists"] === true)} ` +
+						"Check the note and the links to it before you try again.",
+				);
+			}
+			case "exception":
+				// Thrown before or around the rename: what happened is not known from here.
+				this.log(`the move snippet failed for ${from}: ${envelope.message ?? "unknown"}`);
+				return this.settleMove(from, to);
+		}
+		throw unexpected();
+	}
+
+	/** One attempt to send a move. The envelope, or null when the outcome is unknown. */
+	private async sendMove(from: string, to: string, started: number): Promise<Envelope | null> {
+		const out = path.join(this.tmpDir, `notor-mcp-${randomBytes(8).toString("hex")}.result`);
+		try {
+			const code = fillSnippet(MOVE, { out, from, to });
+			const result = await this.exec(["eval", `code=${code}`], Math.max(1_000, started + this.moveTimeoutMs - Date.now()));
+			let envelope = await readEnvelope(out);
+			if (envelope !== null) return envelope;
+			try {
+				classifyEvalWithoutResult(result, this.vault);
+			} catch (e) {
+				if (e instanceof BackendError && NOT_RUN.includes(e.kind)) throw e;
+			}
+			// The client is gone. Obsidian writes the result file itself, so it can still come.
+			while (Date.now() < started + this.moveTimeoutMs) {
+				await sleep(this.movePollMs);
+				envelope = await readEnvelope(out);
+				if (envelope !== null) return envelope;
+			}
+			this.log(`a move of ${from} left no result within ${this.moveTimeoutMs} ms; checking both paths`);
+			return null;
+		} finally {
+			await Promise.all([out, `${out}.part`].map((file) => fs.rm(file, { force: true })));
+		}
+	}
+
+	/** Decide an unconfirmed move from the two paths. Never sends the move again. */
+	private async settleMove(from: string, to: string): Promise<MoveResult> {
+		let state: { fromExists: boolean; toExists: boolean };
+		try {
+			const { envelope } = await this.evalSnippet(MOVE_STATE, { from, to });
+			const value = envelope.value as { fromExists?: unknown; toExists?: unknown } | undefined;
+			if (!envelope.ok || typeof value?.fromExists !== "boolean" || typeof value.toExists !== "boolean") throw new Error("unexpected result");
+			state = { fromExists: value.fromExists, toExists: value.toExists };
+		} catch {
+			throw new BackendError(
+				"move-unknown",
+				`Obsidian did not confirm the move of ${from} to ${to}, and the two paths could not be checked. Look at both before you try again.`,
+			);
+		}
+		if (state.fromExists && !state.toExists) {
+			throw new BackendError("eval-failed", `Obsidian did not confirm the move of ${from}, and the note is still there: nothing was moved. Try again.`);
+		}
+		if (!state.fromExists && state.toExists) {
+			this.log(`a move of ${from} to ${to} was not confirmed; both paths show that it happened`);
+			return { status: "moved", rewritten: null, unchanged: [] };
+		}
+		throw new BackendError(
+			"move-unknown",
+			`Obsidian did not confirm the move of ${from} to ${to}. ${this.bothPaths(from, to, state.fromExists, state.toExists)} Look at both before you try again.`,
+		);
+	}
+
+	private bothPaths(from: string, to: string, fromExists: boolean, toExists: boolean): string {
+		const at = (p: string, there: boolean) => `${there ? "there is a" : "there is no"} note at ${p}`;
+		return `Now ${at(from, fromExists)} and ${at(to, toExists)}.`;
 	}
 }

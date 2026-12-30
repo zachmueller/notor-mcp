@@ -51,7 +51,7 @@ async function connect() {
 }
 
 describe("the MCP server", () => {
-	it("offers the six read tools, the three write tools and the four staging and review tools, with Notor's names and descriptions", async () => {
+	it("offers the six read tools, the three write tools, move_note and the four staging and review tools, with Notor's names and descriptions", async () => {
 		const { client } = await connect();
 		const { tools } = await client.listTools();
 		expect(Object.fromEntries(tools.map((t) => [t.name, t.description]))).toEqual({
@@ -66,6 +66,7 @@ describe("the MCP server", () => {
 			replace_in_note:
 				"Make targeted find/replace edits within a note. Ideal for filling in a skeleton section by section: target one placeholder marker per edit.",
 			update_frontmatter: "Add, modify, or remove specific frontmatter properties.",
+			move_note: "Move and/or rename a note within the vault.",
 			submit_for_review:
 				"Submit every note with staged edits (NOT yet applied) to the user as one batch for review in the browser. Returns a review id at once; nothing is written until the user confirms.",
 			list_staged:
@@ -99,6 +100,7 @@ describe("the MCP server", () => {
 			write_note: { all: ["content", "path"], required: ["path", "content"] },
 			replace_in_note: { all: ["changes", "path"], required: ["path", "changes"] },
 			update_frontmatter: { all: ["path", "remove", "set"], required: ["path"] },
+			move_note: { all: ["add_alias", "new_path", "path"], required: ["path", "new_path"] },
 			list_staged: { all: [], required: [] },
 			discard_staged: { all: ["paths"], required: [] },
 			submit_for_review: { all: [], required: [] },
@@ -126,6 +128,7 @@ describe("the MCP server", () => {
 		expect(instructions).toMatch(/a later notor-mcp response says so\. Then call get_review_result once with its id/);
 		expect(instructions).toContain("Don't poll it");
 		expect(instructions).toContain("never open, confirm or discard a review yourself");
+		expect(instructions).toContain('move_note applies only when the note and its new path are both under "ai/"');
 	});
 
 	it("applies a write over the protocol, and stages one outside autoApprovePaths", async () => {

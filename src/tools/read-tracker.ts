@@ -28,6 +28,13 @@ export class ReadTracker {
 		return this.seen.get(path);
 	}
 
+	/** The note moved: what the session saw of it now belongs to the new path. */
+	move(from: string, to: string): void {
+		const seen = this.seen.get(from);
+		this.seen.delete(from);
+		if (seen !== undefined) this.seen.set(to, seen);
+	}
+
 	/**
 	 * A write changed the note from `base` to `next`. The session knows the result only
 	 * if it knew the note as it was: if what it last saw differs from `base`, someone

@@ -463,3 +463,131 @@ describe("ObsidianCliBackend: Obsidian running without a reachable CLI", () => {
 		await expect(backend.applyNote("ai/n.md", "a", "b")).rejects.toMatchObject({ kind: "cli-unreachable" });
 	});
 });
+
+describe("ObsidianCliBackend: moves", () => {
+	/**
+	 * Plays Obsidian for `MOVE`, `MOVE_STATE` and `LINK_SETTING`. `onMove` returns the
+	 * envelope to write (null for none) and how the client ends; `later` writes an
+	 * envelope after the client has gone, as Obsidian does when a killed client's move
+	 * finishes.
+	 */
+	const moveRunner = (
+		state: { fromExists: boolean; toExists: boolean },
+		onMove: () => { envelope: unknown | null; result?: CliResult; later?: { envelope: unknown; afterMs: number } },
+	): CliRunner => async (_bin, argv) => {
+		const args = snippetArgs(argv);
+		const code = argv.find((a) => a.startsWith("code=")) ?? "";
+		if (code.includes("renameFile")) {
+			const { envelope, result, later } = onMove();
+			if (envelope !== null) await fs.writeFile(args["out"] as string, JSON.stringify(envelope));
+			if (later) setTimeout(() => void fs.writeFile(args["out"] as string, JSON.stringify(later.envelope)), later.afterMs);
+			return result ?? (envelope === null ? answer("", { code: null, killed: "timeout" }) : answer("=> done\n"));
+		}
+		if (code.includes("fromExists: at(A.from)")) {
+			await fs.writeFile(args["out"] as string, JSON.stringify({ ok: true, value: state }));
+			return answer("=> done\n");
+		}
+		if (code.includes("getConfig('alwaysUpdateLinks') === true })")) {
+			await fs.writeFile(args["out"] as string, JSON.stringify({ ok: true, value: false }));
+			return answer("=> done\n");
+		}
+		throw new Error("unexpected snippet");
+	};
+
+	const moveBackend = (run: CliRunner, log: string[] = []) => {
+		const calls: string[] = [];
+		const backend = new ObsidianCliBackend({
+			appRunning: async () => false, bin: "/opt/obsidian-cli", vault: "my-vault", tmpDir,
+			loadingRetryMs: 400, loadingRetryIntervalMs: 5, moveTimeoutMs: 300, movePollMs: 10,
+			log: (m) => log.push(m),
+			run: (bin, argv, options) => {
+				const code = argv.find((a) => a.startsWith("code=")) ?? "";
+				calls.push(code.includes("renameFile") ? "move" : code.includes("fromExists: at(A.from)") ? "state" : "other");
+				return run(bin, argv, options);
+			},
+		});
+		return { backend, calls };
+	};
+
+	it("maps a confirmed move, passing the two paths as a JSON literal and no content", async () => {
+		const log: string[] = [];
+		let argv: readonly string[] = [];
+		const { backend } = moveBackend(async (bin, a, o) => {
+			argv = a;
+			return moveRunner({ fromExists: false, toExists: true }, () => ({
+				envelope: { ok: true, rewritten: ["ai/Index.md"], unchanged: ["board.canvas"], alsoModified: ["x.md"] },
+			}))(bin, a, o);
+		}, log);
+		expect(await backend.moveNote("ai/Plan.md", "ai/Road map.md")).toEqual({
+			status: "moved", rewritten: ["ai/Index.md"], unchanged: ["board.canvas"],
+		});
+		expect(snippetArgs(argv)).toMatchObject({ from: "ai/Plan.md", to: "ai/Road map.md" });
+		expect(log).toEqual([expect.stringMatching(/also saw changes to 1 other file/)]);
+		expect(await leftovers()).toEqual([]);
+	});
+
+	it("maps each refusal", async () => {
+		const refusal = (envelope: unknown) => moveBackend(moveRunner({ fromExists: true, toExists: false }, () => ({ envelope }))).backend.moveNote("a.md", "b.md");
+		expect(await refusal({ ok: false, error: "links-setting-off" })).toEqual({ status: "links-setting-off" });
+		expect(await refusal({ ok: false, error: "not-found" })).toEqual({ status: "not-found" });
+		expect(await refusal({ ok: false, error: "same-path" })).toEqual({ status: "same-path" });
+		expect(await refusal({ ok: false, error: "case-only" })).toEqual({ status: "case-only" });
+		expect(await refusal({ ok: false, error: "exists", path: "B.md" })).toEqual({ status: "exists", path: "B.md" });
+		await expect(refusal({ ok: false, error: "rename-failed", message: "EACCES", fromExists: true, toExists: false })).rejects.toMatchObject({
+			kind: "cli-error", message: "Obsidian could not move a.md: EACCES. Nothing was moved.",
+		});
+		await expect(refusal({ ok: false, error: "rename-failed", message: "boom", fromExists: false, toExists: true })).rejects.toMatchObject({
+			kind: "move-unknown",
+			message: "Obsidian reported an error while moving a.md to b.md (boom). Now there is no note at a.md and there is a note at b.md. Check the note and the links to it before you try again.",
+		});
+	});
+
+	it("waits for a result file that arrives after the client has gone", async () => {
+		const { backend, calls } = moveBackend(moveRunner({ fromExists: true, toExists: false }, () => ({
+			envelope: null, later: { envelope: { ok: true, rewritten: [], unchanged: [] }, afterMs: 60 },
+		})));
+		expect(await backend.moveNote("a.md", "b.md")).toEqual({ status: "moved", rewritten: [], unchanged: [] });
+		expect(calls).toEqual(["move"]);
+	});
+
+	it("settles a move with no result from the two paths, and never sends it again", async () => {
+		const moved = moveBackend(moveRunner({ fromExists: false, toExists: true }, () => ({ envelope: null })));
+		expect(await moved.backend.moveNote("a.md", "b.md")).toEqual({ status: "moved", rewritten: null, unchanged: [] });
+		expect(moved.calls).toEqual(["move", "state"]);
+
+		const notMoved = moveBackend(moveRunner({ fromExists: true, toExists: false }, () => ({ envelope: null })));
+		await expect(notMoved.backend.moveNote("a.md", "b.md")).rejects.toMatchObject({
+			kind: "eval-failed", message: "Obsidian did not confirm the move of a.md, and the note is still there: nothing was moved. Try again.",
+		});
+		expect(notMoved.calls).toEqual(["move", "state"]);
+
+		const both = moveBackend(moveRunner({ fromExists: true, toExists: true }, () => ({ envelope: null })));
+		await expect(both.backend.moveNote("a.md", "b.md")).rejects.toMatchObject({
+			kind: "move-unknown",
+			message: "Obsidian did not confirm the move of a.md to b.md. Now there is a note at a.md and there is a note at b.md. Look at both before you try again.",
+		});
+		expect(both.calls).toEqual(["move", "state"]);
+	});
+
+	it("settles from the paths after a snippet exception too", async () => {
+		const { backend, calls } = moveBackend(moveRunner({ fromExists: false, toExists: true }, () => ({
+			envelope: { ok: false, error: "exception", message: "x" },
+		})));
+		expect(await backend.moveNote("a.md", "b.md")).toEqual({ status: "moved", rewritten: null, unchanged: [] });
+		expect(calls).toEqual(["move", "state"]);
+	});
+
+	it("sends the move again only after an answer that means it never ran", async () => {
+		let n = 0;
+		const { backend, calls } = moveBackend(moveRunner({ fromExists: true, toExists: false }, () =>
+			n++ === 0 ? { envelope: null, result: LOADING } : { envelope: { ok: true, rewritten: [], unchanged: [] } },
+		));
+		expect(await backend.moveNote("a.md", "b.md")).toEqual({ status: "moved", rewritten: [], unchanged: [] });
+		expect(calls).toEqual(["move", "move"]);
+	});
+
+	it("reads the link setting", async () => {
+		const { backend } = moveBackend(moveRunner({ fromExists: true, toExists: false }, () => ({ envelope: null })));
+		expect(await backend.linkUpdatesOn()).toBe(false);
+	});
+});

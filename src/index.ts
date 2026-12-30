@@ -71,6 +71,16 @@ async function main(): Promise<void> {
 			? "startup check: ready"
 			: `startup check: ${startup.verdict}. ${startup.message} Tools will report this until it is fixed.`,
 	);
+	// An early warning only: the move snippet checks the setting again before every move.
+	if (startup.verdict === "ready") {
+		try {
+			if (!(await backend.linkUpdatesOn())) {
+				log(`startup check: Obsidian's "Automatically update internal links" is off, so move_note refuses every move until it is turned on (Settings → Files and links).`);
+			}
+		} catch (e) {
+			log(`startup check: could not read the link setting: ${(e as Error).message}`);
+		}
+	}
 }
 
 main().catch((e: unknown) => {

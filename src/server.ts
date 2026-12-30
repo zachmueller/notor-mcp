@@ -1,4 +1,4 @@
-// The MCP server: the read tools, the write tools, list_staged, discard_staged,
+// The MCP server: the read tools, the write tools, move_note, list_staged, discard_staged,
 // submit_for_review and get_review_result, registered on an `McpServer`, with the
 // staging contract in the server's `instructions`.
 //
@@ -19,6 +19,7 @@ import * as getOutlinks from "./tools/get-outlinks.js";
 import * as getReviewResult from "./tools/get-review-result.js";
 import * as listStaged from "./tools/list-staged.js";
 import * as listVault from "./tools/list-vault.js";
+import * as moveNote from "./tools/move-note.js";
 import * as readFrontmatter from "./tools/read-frontmatter.js";
 import * as readNote from "./tools/read-note.js";
 import * as replaceInNote from "./tools/replace-in-note.js";
@@ -47,6 +48,7 @@ export function serverInstructions(autoApprovePaths: readonly string[]): string 
 	return [
 		"notor-mcp is the only way to change notes in the user's Obsidian vault.",
 		`- Writes (write_note, replace_in_note, update_frontmatter) under ${approved} apply at once. Writes to any other note are STAGED: they are NOT applied, nothing is written to the vault, and the result says "NOT applied". A staged edit is not done until the user confirms it.`,
+		`- move_note applies only when the note and its new path are both under ${approved}, and Obsidian then rewrites the links to it across the vault.`,
 		"- When the staged edits are ready, call submit_for_review. The user then reviews them in the browser and decides what is written. Staged edits that are not submitted are lost when the MCP restarts.",
 		"- Once the user confirms a review, a later notor-mcp response says so. Then call get_review_result once with its id, to see per note what was applied, modified, rejected or failed. Don't poll it before that.",
 		"- read_note returns a note with staged edits as the edits leave it, with a separate warning; raw=true returns the file on disk.",
@@ -110,6 +112,7 @@ export function createServer(ctx: ToolContext, options: ServerOptions = {}): Mcp
 	register(writeNote);
 	register(replaceInNote);
 	register(updateFrontmatter);
+	register(moveNote);
 	register(listStaged);
 	register(discardStaged);
 	register(submitForReview);

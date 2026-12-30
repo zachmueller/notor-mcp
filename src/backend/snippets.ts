@@ -215,6 +215,81 @@ export const CREATE = wrap(`
 		await app.vault.create(A.path, content);
 		return done({ ok: true });`);
 
+/**
+ * Move or rename a note with Obsidian's own rename, which rewrites the links to it.
+ * Args: `{out, from, to}`. No content goes in or out.
+ *
+ * Ported from `MOVE` in spikes/08-move-link-rewriting/run.mjs. Why not the CLI's
+ * `move path= to=` (spike 08): it guesses whether `to=` is a folder or a file, prints
+ * the vault's absolute path when the folder is missing, can't check the link setting,
+ * and reports nothing about the files it rewrote.
+ *
+ * - The link setting is checked here, right before the rename: with it off, Obsidian
+ *   renames the file and then opens a dialog that blocks this call and every later
+ *   move. The server's startup check only warns early.
+ * - The destination is looked up ignoring case, so a note that differs only in case
+ *   is `exists`, and the source itself is `case-only` (Obsidian refuses that rename).
+ * - A missing destination folder is created; a file in the way is `exists`.
+ * - The files that link to the note are read from the metadata cache before the
+ *   rename, and each one's text before and after. `rewritten` is the files whose
+ *   text changed, `unchanged` the rest. A canvas is saved again during the rename,
+ *   so it is usually in `rewritten`, but it gets the new path only about half a
+ *   second after the rename returns. `alsoModified` is anything else the vault
+ *   reported as modified while the rename ran, for the log.
+ * - A failure during the rename reports whether each path exists, so that it is
+ *   never taken for a clean "nothing happened".
+ */
+export const MOVE = wrap(`
+		if (app.vault.getConfig('alwaysUpdateLinks') !== true) return done({ ok: false, error: 'links-setting-off' });
+		const file = app.vault.getAbstractFileByPath(A.from);
+		if (!file || file.children) return done({ ok: false, error: 'not-found' });
+		if (A.from === A.to) return done({ ok: false, error: 'same-path' });
+		const lookup = (p) => app.vault.getAbstractFileByPath(p) || app.vault.getAbstractFileByPathInsensitive(p);
+		const hit = lookup(A.to);
+		if (hit && hit.path === file.path) return done({ ok: false, error: 'case-only' });
+		if (hit) return done({ ok: false, error: 'exists', path: hit.path });
+		const parent = A.to.includes('/') ? A.to.slice(0, A.to.lastIndexOf('/')) : '';
+		if (parent) {
+			const folder = lookup(parent);
+			if (!folder) await app.vault.createFolder(parent);
+			else if (!folder.children) return done({ ok: false, error: 'exists', path: folder.path });
+		}
+		const links = app.metadataCache.resolvedLinks;
+		const predicted = Object.keys(links).filter((src) => links[src][A.from] && src !== A.from);
+		const read = async (p) => { try { return await app.vault.adapter.read(p); } catch (e) { return null; } };
+		const before = {};
+		for (const p of predicted) before[p] = await read(p);
+		const modified = new Set();
+		const ref = app.vault.on('modify', (f) => modified.add(f.path));
+		try {
+			await app.fileManager.renameFile(file, A.to);
+		} catch (e) {
+			return done({
+				ok: false, error: 'rename-failed', message: String(e && e.message || e),
+				fromExists: !!app.vault.getAbstractFileByPath(A.from), toExists: !!app.vault.getAbstractFileByPath(A.to),
+			});
+		} finally {
+			app.vault.offref(ref);
+		}
+		const rewritten = [];
+		const unchanged = [];
+		for (const p of predicted) ((await read(p)) !== before[p] ? rewritten : unchanged).push(p);
+		const alsoModified = [...modified].filter((p) => !rewritten.includes(p) && p !== A.to);
+		return done({ ok: true, rewritten, unchanged, alsoModified });`);
+
+/**
+ * Whether a note is at each of two exact paths. Args: `{out, from, to}`. Settles a
+ * move that Obsidian did not confirm; the move is never sent again to find out
+ * (spike 08: a second run answers "not found" when the first one worked).
+ */
+export const MOVE_STATE = wrap(`
+		const at = (p) => { const f = app.vault.getAbstractFileByPath(p); return !!f && !f.children; };
+		return done({ ok: true, value: { fromExists: at(A.from), toExists: at(A.to) } });`);
+
+/** Whether "Automatically update internal links" is on. Args: `{out}`. */
+export const LINK_SETTING = wrap(`
+		return done({ ok: true, value: app.vault.getConfig('alwaysUpdateLinks') === true });`);
+
 /** Put the arguments into a snippet as one JSON literal. */
 export function fillSnippet(snippet: string, args: Readonly<Record<string, string>>): string {
 	// A function as the replacement, so that `$&` and friends in a path are not

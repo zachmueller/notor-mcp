@@ -9,6 +9,8 @@
 // - `applyNote` is a compare-and-swap with the same unsaved-typing guard as the
 //   snippet (`guard.ts`), against editors a test opens with `openEditor`
 // - `createNote` refuses a path that exists in any case
+// - `moveNote` checks what the `MOVE` snippet checks, renames the file, and rewrites
+//   the wikilinks that pointed at it to the new name
 //
 // It is not a model of Obsidian. Link resolution in particular is the simple case
 // only: by name, or by a path suffix, with the shortest path winning.
@@ -16,8 +18,8 @@
 import { parse as parseYaml } from "yaml";
 import { guardEdit, type EditorView } from "./guard.js";
 import {
-	BackendError, type ApplyResult, type CreateResult, type FolderListing, type NoteContent, type Outlinks,
-	type PathStat, type SearchHit, type VaultBackend,
+	BackendError, type ApplyResult, type CreateResult, type FolderListing, type MoveResult, type NoteContent,
+	type Outlinks, type PathStat, type SearchHit, type VaultBackend,
 } from "./types.js";
 import { fold, parentOf } from "../paths.js";
 
@@ -302,6 +304,64 @@ export class FakeVaultBackend implements VaultBackend {
 		this.write(path, content);
 		this.writes.push({ path, content });
 		return { status: "created" };
+	}
+	/** Obsidian's "Automatically update internal links". */
+	linkUpdates = true;
+	/** Set to make the next move happen and report, as a lost result would, that the rewritten files are unknown. */
+	loseNextMoveResult = false;
+	/** Every move, in order. */
+	readonly moves: Array<{ from: string; to: string }> = [];
+
+	async linkUpdatesOn(): Promise<boolean> {
+		this.enter("linkUpdatesOn", "");
+		return this.linkUpdates;
+	}
+
+	async moveNote(from: string, to: string): Promise<MoveResult> {
+		this.enter("moveNote", from);
+		if (!this.linkUpdates) return { status: "links-setting-off" };
+		const content = this.files.get(from);
+		if (content === undefined) return { status: "not-found" };
+		if (from === to) return { status: "same-path" };
+		const hit = this.findInsensitive(to);
+		if (hit?.path === from) return { status: "case-only" };
+		if (hit) return { status: "exists", path: hit.path };
+		const parent = parentOf(to);
+		const folder = parent === "" ? null : this.findInsensitive(parent);
+		if (folder && folder.kind === "file") return { status: "exists", path: folder.path };
+		this.takeFailure();
+
+		// Work out the rewrites while the links still resolve to the old path.
+		const name = (to.split("/").pop() ?? to).replace(/\.md$/i, "");
+		const linking = [...this.files.keys()].filter((f) => f !== from && f.toLowerCase().endsWith(".md") && this.links(f).resolved.includes(from));
+		const next = new Map<string, string>();
+		for (const file of linking) {
+			const before = this.files.get(file) ?? "";
+			const after = before.replace(/(!?\[\[)([^\]|#^]+)([^\]]*\]\])/g, (all, open: string, target: string, rest: string) =>
+				this.linkpath(target.trim()) === from ? `${open}${name}${rest}` : all,
+			);
+			next.set(file, after);
+		}
+		const mtime = this.mtimes.get(from);
+		this.files.delete(from);
+		this.mtimes.delete(from);
+		this.write(to, content, mtime);
+		const rewritten: string[] = [];
+		const unchanged: string[] = [];
+		for (const [file, after] of next) {
+			if (after === this.files.get(file)) {
+				unchanged.push(file);
+				continue;
+			}
+			this.write(file, after);
+			rewritten.push(file);
+		}
+		this.moves.push({ from, to });
+		if (this.loseNextMoveResult) {
+			this.loseNextMoveResult = false;
+			return { status: "moved", rewritten: null, unchanged: [] };
+		}
+		return { status: "moved", rewritten, unchanged };
 	}
 }
 

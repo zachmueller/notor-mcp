@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { guardEdit, type EditorView } from "./guard.js";
-import { APPLY, CREATE, fillSnippet } from "./snippets.js";
+import { APPLY, CREATE, fillSnippet, LINK_SETTING, MOVE, MOVE_STATE } from "./snippets.js";
 
 // The write snippets are code that runs inside Obsidian. These tests run the very same
 // strings against a stand-in `app` that has the few methods they call, so their logic
@@ -248,5 +248,145 @@ describe("guardEdit", () => {
 		expect(guardEdit(crlf, crlf.replace("line 1", "LINE 1"), [{ buffer: SEED, dirty: undefined }])).toEqual({
 			refused: null, flagMissing: true,
 		});
+	});
+});
+
+// ── MOVE ───────────────────────────────────────────────────────────────────────────
+
+/** A stand-in for what `MOVE` touches: the index, the link cache, the rename, the modify events. */
+class MoveApp {
+	files = new Map<string, string>();
+	folders = new Set<string>();
+	alwaysUpdateLinks: unknown = true;
+	/** Source → targets, as `metadataCache.resolvedLinks`. */
+	links: Record<string, Record<string, number>> = {};
+	/** What the rename does to the other files, by path. */
+	rewrites: Record<string, string> = {};
+	renameError: Error | null = null;
+	renames: Array<[string, string]> = [];
+	private listeners: Array<(f: { path: string }) => void> = [];
+
+	private entry(p: string) {
+		if (this.files.has(p)) return { path: p };
+		if (this.folders.has(p)) return { path: p, children: [] };
+		return null;
+	}
+
+	readonly vault = {
+		getConfig: (key: string) => (key === "alwaysUpdateLinks" ? this.alwaysUpdateLinks : undefined),
+		getAbstractFileByPath: (p: string) => this.entry(p),
+		getAbstractFileByPathInsensitive: (p: string) => {
+			const wanted = p.toLowerCase();
+			for (const f of [...this.files.keys(), ...this.folders]) if (f.toLowerCase() === wanted) return this.entry(f);
+			return null;
+		},
+		createFolder: async (p: string) => {
+			this.folders.add(p);
+		},
+		on: (_event: string, fn: (f: { path: string }) => void) => {
+			this.listeners.push(fn);
+			return fn;
+		},
+		offref: (ref: (f: { path: string }) => void) => {
+			this.listeners = this.listeners.filter((l) => l !== ref);
+		},
+		adapter: {
+			read: async (p: string) => {
+				const text = this.files.get(p);
+				if (text === undefined) throw new Error("ENOENT");
+				return text;
+			},
+		},
+	};
+
+	readonly metadataCache = { resolvedLinks: this.links };
+
+	readonly fileManager = {
+		renameFile: async (file: { path: string }, to: string) => {
+			if (this.renameError) throw this.renameError;
+			const text = this.files.get(file.path) ?? "";
+			this.files.delete(file.path);
+			this.files.set(to, text);
+			this.renames.push([file.path, to]);
+			for (const [p, next] of Object.entries(this.rewrites)) {
+				this.files.set(p, next);
+				for (const l of this.listeners) l({ path: p });
+			}
+		},
+	};
+}
+
+async function runMove(snippet: string, app: MoveApp, from: string, to: string) {
+	const out = path.join(dir, "out.json");
+	const code = fillSnippet(snippet, { out, from, to });
+	const evaluate = new Function("app", "require", "Buffer", `return ${code}`) as (...a: unknown[]) => Promise<unknown>;
+	const returned = await evaluate(app, require, Buffer);
+	return { envelope: JSON.parse(await fs.readFile(out, "utf8")) as Record<string, unknown>, returned };
+}
+
+function vaultWithLinks() {
+	const app = new MoveApp();
+	app.files.set("ai/Plan.md", "plan");
+	app.files.set("ai/Index.md", "[[Plan]]");
+	app.files.set("notes/Same.md", "[[Plan]]");
+	app.files.set("board.canvas", "{}");
+	app.files.set("ai/Other.md", "other");
+	app.folders.add("ai");
+	app.folders.add("notes");
+	app.links["ai/Index.md"] = { "ai/Plan.md": 1 };
+	app.links["notes/Same.md"] = { "ai/Plan.md": 1 };
+	app.links["board.canvas"] = { "ai/Plan.md": 1 };
+	app.links["ai/Plan.md"] = { "ai/Plan.md": 1 };
+	app.rewrites = { "ai/Index.md": "[[Roadmap]]", "elsewhere.md": "touched" };
+	return app;
+}
+
+describe("MOVE", () => {
+	it("renames, and reports which linking files changed and which did not", async () => {
+		const app = vaultWithLinks();
+		const r = await runMove(MOVE, app, "ai/Plan.md", "ai/new/Roadmap.md");
+		expect(r.returned).toBe("done");
+		expect(r.envelope).toEqual({
+			ok: true, rewritten: ["ai/Index.md"], unchanged: ["notes/Same.md", "board.canvas"], alsoModified: ["elsewhere.md"],
+		});
+		expect(app.renames).toEqual([["ai/Plan.md", "ai/new/Roadmap.md"]]);
+		expect(app.folders.has("ai/new")).toBe(true);
+	});
+
+	it("checks the link setting before anything else", async () => {
+		const app = vaultWithLinks();
+		app.alwaysUpdateLinks = undefined;
+		expect((await runMove(MOVE, app, "ai/Plan.md", "ai/Roadmap.md")).envelope).toEqual({ ok: false, error: "links-setting-off" });
+		expect(app.renames).toEqual([]);
+	});
+
+	it("refuses a missing note, the same path, a case-only rename, and a destination in any case", async () => {
+		const app = vaultWithLinks();
+		expect((await runMove(MOVE, app, "ai/Gone.md", "ai/X.md")).envelope).toEqual({ ok: false, error: "not-found" });
+		expect((await runMove(MOVE, app, "ai", "ai/X.md")).envelope).toEqual({ ok: false, error: "not-found" });
+		expect((await runMove(MOVE, app, "ai/Plan.md", "ai/Plan.md")).envelope).toEqual({ ok: false, error: "same-path" });
+		expect((await runMove(MOVE, app, "ai/Plan.md", "AI/plan.md")).envelope).toEqual({ ok: false, error: "case-only" });
+		expect((await runMove(MOVE, app, "ai/Plan.md", "AI/other.md")).envelope).toEqual({ ok: false, error: "exists", path: "ai/Other.md" });
+		expect((await runMove(MOVE, app, "ai/Plan.md", "ai/Other.md/x.md")).envelope).toEqual({ ok: false, error: "exists", path: "ai/Other.md" });
+		expect(app.renames).toEqual([]);
+	});
+
+	it("reports where the note is when the rename itself fails", async () => {
+		const app = vaultWithLinks();
+		app.renameError = new Error("EACCES");
+		expect((await runMove(MOVE, app, "ai/Plan.md", "ai/Roadmap.md")).envelope).toEqual({
+			ok: false, error: "rename-failed", message: "EACCES", fromExists: true, toExists: false,
+		});
+	});
+});
+
+describe("MOVE_STATE and LINK_SETTING", () => {
+	it("say whether a note is at each path, and whether links are updated", async () => {
+		const app = vaultWithLinks();
+		expect((await runMove(MOVE_STATE, app, "ai/Plan.md", "ai/Roadmap.md")).envelope).toEqual({ ok: true, value: { fromExists: true, toExists: false } });
+		expect((await runMove(MOVE_STATE, app, "ai", "ai/Other.md")).envelope).toEqual({ ok: true, value: { fromExists: false, toExists: true } });
+		expect((await runMove(LINK_SETTING, app, "", "")).envelope).toEqual({ ok: true, value: true });
+		app.alwaysUpdateLinks = "yes";
+		expect((await runMove(LINK_SETTING, app, "", "")).envelope).toEqual({ ok: true, value: false });
 	});
 });

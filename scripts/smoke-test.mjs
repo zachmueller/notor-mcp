@@ -316,6 +316,110 @@ async function openNote(rel) {
 const changeLines = async () =>
 	(await fs.readFile(changeLog, "utf8").catch(() => "")).split("\n").filter(Boolean).map((l) => JSON.parse(l));
 
+// ── move_note ─────────────────────────────────────────────────────────────────────
+
+/**
+ * An approved move with add_alias, against the real rename: the links in a note outside
+ * the approved folder, an excluded note and a note in a folder symlinked in from outside
+ * the vault are rewritten, a canvas follows shortly after, and the change log has the
+ * move and the alias. Then the refusals, and the link setting switched off.
+ * The fixtures are written here, after the read checks, so their listings don't change.
+ */
+async function moveChecks(server) {
+	// The scratch vault may have "Automatically update internal links" off (a new vault
+	// had it so): switch it on for these checks, and put the vault's own value back.
+	const original = await evalValue("return app.vault.getConfig('alwaysUpdateLinks');");
+	try {
+		await evalValue("app.vault.setConfig('alwaysUpdateLinks', true); return null;");
+		await moveChecksWithLinkUpdates(server);
+	} finally {
+		await evalValue("app.vault.setConfig('alwaysUpdateLinks', P.v); return null;", { v: original });
+	}
+	check("the vault's own link setting is put back", (await evalValue("return app.vault.getConfig('alwaysUpdateLinks');")) === original, j(original));
+}
+
+async function moveChecksWithLinkUpdates({ call }) {
+	const M = `${DIR}/moves`;
+	const fixtures = {
+		[`${A}/Move me.md`]: "---\ntags: [m]\n---\n# Heading\n\nMove me.\n",
+		[`${M}/Links.md`]: "Links to [[Move me]] and [[Move me#Heading|the heading]].\n",
+		[`${DIR}/excluded/Move hidden.md`]: "Hidden link to [[Move me]].\n",
+		[`${M}/Board.canvas`]: j({ nodes: [{ id: "n1", type: "file", file: `${A}/Move me.md`, x: 0, y: 0, width: 400, height: 300 }], edges: [] }),
+	};
+	for (const [rel, content] of Object.entries(fixtures)) {
+		await fs.mkdir(path.dirname(path.join(root, rel)), { recursive: true });
+		await fs.writeFile(path.join(root, rel), content);
+	}
+	const linkedFile = path.join(linkedExcluded, "Linked move.md");
+	await fs.writeFile(linkedFile, "Linked from outside: [[Move me]].\n");
+	const linking = [`${M}/Links.md`, `${DIR}/excluded/Move hidden.md`, `${DIR}/linked-excluded/Linked move.md`, `${M}/Board.canvas`];
+	await waitFor("the move fixtures' links to be resolved", () =>
+		evalValue("const r = app.metadataCache.resolvedLinks; return P.from.every((f) => r[f] && r[f][P.to]);", { from: linking, to: `${A}/Move me.md` }),
+	);
+
+	const changesBefore = (await changeLines()).length;
+	let r = await call("move_note", { path: `${A}/Move me`, new_path: `${A}/moved/Renamed`, add_alias: true });
+	check(
+		"move_note moves an approved note, lists the visible rewritten files, counts the excluded ones, and adds the alias",
+		!r.isError &&
+			r.blocks[0] ===
+				`Moved: ${A}/Move me.md → ${A}/moved/Renamed.md.\nObsidian rewrote the links to it in 2 files:\n- ${M}/Links.md\n- ${M}/Board.canvas\n` +
+					`And in 2 files under excluded folders.\nAlias: added "Move me" to its aliases.`,
+		`${r.ms} ms ${j(r.blocks)}`,
+	);
+	check(
+		"...and says that the canvas gets its new path shortly after",
+		r.blocks[1] === `[notor-mcp] Obsidian puts the new path into a canvas that shows the note shortly after the move returns: ${M}/Board.canvas.`,
+		j(r.blocks[1]),
+	);
+	check(
+		"...the note is at its new path with the alias, and the links are rewritten in all three notes, including the real file outside the vault",
+		!(await exists(`${A}/Move me.md`)) &&
+			(await disk(`${A}/moved/Renamed.md`)) === "---\ntags: [m]\naliases:\n  - Move me\n---\n# Heading\n\nMove me.\n" &&
+			(await disk(`${M}/Links.md`)) === "Links to [[Renamed]] and [[Renamed#Heading|the heading]].\n" &&
+			(await disk(`${DIR}/excluded/Move hidden.md`)) === "Hidden link to [[Renamed]].\n" &&
+			(await fs.readFile(linkedFile, "utf8")) === "Linked from outside: [[Renamed]].\n",
+		j([await disk(`${A}/moved/Renamed.md`).catch(() => null), await disk(`${M}/Links.md`)]),
+	);
+	await waitFor("the canvas to get the new path", async () => (await disk(`${M}/Board.canvas`)).includes(`${A}/moved/Renamed.md`), 5_000).catch(() => {});
+	check("...and the canvas has the new path soon after", (await disk(`${M}/Board.canvas`)).includes(`${A}/moved/Renamed.md`));
+	const logged = (await changeLines()).slice(changesBefore);
+	const realLinked = await fs.realpath(linkedFile);
+	check(
+		"...the change log has the move (paths, hash, rewritten files, the real location outside the vault) and then the alias",
+		logged.length === 2 &&
+			logged[0].tool === "move_note" && logged[0].path === `${A}/Move me.md` && logged[0].newPath === `${A}/moved/Renamed.md` &&
+			logged[0].hash === createHash("sha256").update(fixtures[`${A}/Move me.md`]).digest("hex") &&
+			j([...logged[0].rewritten].sort()) === j([...linking].sort()) &&
+			j(logged[0].realPaths) === j({ [`${DIR}/linked-excluded/Linked move.md`]: realLinked }) &&
+			logged[0].diff === undefined && logged[0].reviewId === null &&
+			logged[1].tool === "move_note" && logged[1].path === `${A}/moved/Renamed.md` && logged[1].diff.includes("+  - Move me"),
+		j(logged.map((l) => ({ ...l, diff: l.diff ? "…" : undefined, realPaths: l.realPaths ? Object.keys(l.realPaths) : undefined }))),
+	);
+
+	// ── refusals ─────────────────────────────────────────────────────────────────
+	const refusals = [
+		["a new path outside the approved folder", { path: `${A}/moved/Renamed`, new_path: `${M}/Out.md` }, /is outside the folders where writes apply at once/],
+		["a folder path", { path: `${A}/moved/Renamed`, new_path: `${A}/` }, /is a folder path\. Give the full new path/],
+		["an existing note in another case", { path: `${A}/moved/Renamed`, new_path: `${A}/plan.md` }, /already exists/],
+		["an excluded new path", { path: `${A}/moved/Renamed`, new_path: `${DIR}/excluded/X.md` }, /excludePaths.*Nothing was moved\./s],
+	];
+	for (const [what, args, expected] of refusals) {
+		r = await call("move_note", args);
+		check(`move_note refuses ${what}, and nothing moves`, r.isError && expected.test(r.text) && (await exists(`${A}/moved/Renamed.md`)), r.text);
+	}
+
+	// ── the link setting off ─────────────────────────────────────────────────────
+	await evalValue("app.vault.setConfig('alwaysUpdateLinks', false); return null;");
+	r = await call("move_note", { path: `${A}/moved/Renamed`, new_path: `${A}/Again.md` });
+	check(
+		"with \"Automatically update internal links\" off, move_note refuses before any rename, so no dialog opens",
+		r.isError && /"Automatically update internal links" is off/.test(r.text) && (await exists(`${A}/moved/Renamed.md`)) && !(await exists(`${A}/Again.md`)),
+		`${r.ms} ms ${r.text}`,
+	);
+	check("...and no further change-log lines were written", (await changeLines()).length === changesBefore + 2);
+}
+
 // ── Staging, submit_for_review, and Confirm in the review process ─────────────────
 
 const S = `${DIR}/staged`;
@@ -1150,8 +1254,8 @@ try {
 
 	const tools = (await server.client.listTools()).tools.map((t) => t.name).sort();
 	check(
-		"the server lists its six read tools, three write tools and four staging and review tools",
-		j(tools) === j(["discard_staged", "get_backlinks", "get_outlinks", "get_review_result", "list_staged", "list_vault", "read_frontmatter", "read_note", "replace_in_note", "search_vault", "submit_for_review", "update_frontmatter", "write_note"]),
+		"the server lists its six read tools, three write tools, move_note and four staging and review tools",
+		j(tools) === j(["discard_staged", "get_backlinks", "get_outlinks", "get_review_result", "list_staged", "list_vault", "move_note", "read_frontmatter", "read_note", "replace_in_note", "search_vault", "submit_for_review", "update_frontmatter", "write_note"]),
 		j(tools),
 	);
 
@@ -1431,6 +1535,7 @@ try {
 	);
 
 	await writeChecks(server);
+	await moveChecks(server);
 	await stagingChecks(server);
 	await discardChecks(server);
 	await heldChecks(server);
