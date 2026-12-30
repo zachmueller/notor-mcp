@@ -20,12 +20,15 @@
 // is `failed`, and is not retried: reopening the review merges again.
 
 import { createTwoFilesPatch } from "diff";
-import { BackendError, type VaultBackend } from "../backend/types.js";
+import path from "node:path";
+import { BackendError, type MoveResult, type VaultBackend } from "../backend/types.js";
 import type { ChangeLog } from "../change-log.js";
+import { withAlias } from "../tools/aliases.js";
+import { SpliceError } from "../tools/yaml-splice.js";
 import type { PathGate } from "../gate.js";
 import type { Logger } from "../log.js";
 import { hasConflictMarkers, mergeNote } from "./merge.js";
-import type { NoteResult, Review, ReviewNote } from "./store.js";
+import type { MoveOutcome, NoteResult, Review, ReviewNote } from "./store.js";
 
 /** A note of the review as the page shows it. */
 export interface LoadedNote {
@@ -117,6 +120,11 @@ export async function confirmNotes(
 			results.push(status === "rejected" ? { path: note.path, status } : failed(problem));
 			continue;
 		}
+		if (note.move && !one.rebased && one.proposed === one.original && final === one.original) {
+			// A move with no edits: no text to write. Its move comes after every note's edits.
+			results.push({ path: note.path, status: "applied", moveOnly: true });
+			continue;
+		}
 		if (status === "rejected" || (one.rebased && final === one.original)) {
 			// Nothing to write. A rebased note whose merge left the disk as it was already
 			// has every proposed change.
@@ -193,4 +201,149 @@ async function writeOne(
 		result.warning = "Written, but its change-log entry could not be.";
 	}
 	return result;
+}
+
+// ── Moves (step 7) ─────────────────────────────────────────────────────────────────
+//
+// After every note's edits, the kept moves run, in order, and then the aliases
+// (decided 2026-12-30). A note whose edits failed is not moved, so its proposal is
+// staged again whole. A move is never run again when its outcome is unknown: the
+// backend settles it from the two paths.
+
+const basename = (p: string) => (p.split("/").pop() ?? p).replace(/\.md$/i, "");
+const isWithin = (child: string, parent: string) =>
+	child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
+
+/**
+ * Run the moves of the notes that have one, and put each outcome on its note's result.
+ * `keep[i]` is false when the reviewer rejected note i's move (or the whole note).
+ */
+export async function confirmMoves(
+	deps: ConfirmDeps,
+	review: Review,
+	loaded: readonly LoadedNote[],
+	finals: readonly string[],
+	keep: readonly boolean[],
+	results: NoteResult[],
+): Promise<void> {
+	const aliases: Array<{ result: MoveOutcome; to: string; oldName: string }> = [];
+	for (const [i, one] of loaded.entries()) {
+		const move = one.note.move;
+		const result = results[i];
+		if (!move || !result) continue;
+		const failed = (reason: string): MoveOutcome => ({ to: move.to, status: "failed", reason });
+		if (keep[i] === false) {
+			result.move = { to: move.to, status: "rejected" };
+			continue;
+		}
+		if (result.status === "failed") {
+			result.move = failed("Its edits were not written, so it was not moved either.");
+			continue;
+		}
+		try {
+			result.move = await moveOne(deps, review.id, one, finals[i] ?? one.proposed, result.status);
+		} catch (e) {
+			if (e instanceof BackendError) {
+				result.move = failed(e.message);
+			} else {
+				deps.log(`review ${review.id}, move of ${one.note.path}: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+				result.move = failed("notor-mcp hit an internal error on this move; details are in the review process's log. Check both paths to see whether it happened.");
+			}
+		}
+		if (result.move.status === "applied" && move.addAlias) aliases.push({ result: result.move, to: move.to, oldName: basename(one.note.path) });
+	}
+	for (const a of aliases) a.result.alias = await addAlias(deps, review.id, a.to, a.oldName);
+}
+
+async function moveOne(
+	deps: ConfirmDeps,
+	reviewId: string,
+	loaded: LoadedNote,
+	final: string,
+	status: NoteResult["status"],
+): Promise<MoveOutcome> {
+	const { note } = loaded;
+	const to = note.move?.to ?? "";
+	const failed = (reason: string): MoveOutcome => ({ to, status: "failed", reason });
+	// The config may have changed since the move was staged: an exclusion still wins.
+	const decision = await deps.gate.checkNote(to, { resolveNames: false });
+	if (decision.decision === "excluded" || decision.decision === "refused") return failed(decision.message);
+
+	const moved: MoveResult = await deps.backend.moveNote(note.path, to);
+	switch (moved.status) {
+		case "links-setting-off":
+			return failed(`Obsidian's "Automatically update internal links" is off, so the note was not moved (a move would open a dialog in Obsidian). Turn it on in Settings → Files and links, then stage the move again.`);
+		case "not-found":
+			return failed("The note is gone from its old path, so it was not moved.");
+		case "exists":
+			return failed(`${moved.path} exists now, so the note was not moved.`);
+		case "same-path":
+		case "case-only":
+			return failed("The new path is the old one, or differs from it only in case, so the note was not moved.");
+		case "moved":
+			break;
+	}
+	const outcome: MoveOutcome = { to, status: "applied", rewritten: moved.rewritten === null ? null : moved.rewritten.length };
+	// What the note holds as it moves: what Confirm wrote, or the disk.
+	const content = status === "rejected" || final === loaded.original ? loaded.disk : final;
+	let realPaths: Record<string, string> = {};
+	if (moved.rewritten !== null) {
+		try {
+			const root = await deps.backend.realpath("");
+			for (const file of moved.rewritten) {
+				const real = await deps.backend.realpath(file);
+				if (!isWithin(real, root)) realPaths[file] = real;
+			}
+		} catch (e) {
+			deps.log(`review ${reviewId}: the real locations of the rewritten files could not be found: ${(e as Error).message}`);
+			realPaths = {};
+		}
+	}
+	try {
+		await deps.changeLog.append({ kind: "move", tool: "review", path: note.path, newPath: to, content, rewritten: moved.rewritten, realPaths, reviewId });
+	} catch (e) {
+		deps.log(`the change log entry for review ${reviewId}'s move of ${note.path} could not be written: ${(e as Error).message}`);
+		outcome.warning = "Moved, but its change-log entry could not be written.";
+	}
+	return outcome;
+}
+
+/** Add the old name to the moved note's aliases, through the guarded apply. */
+async function addAlias(deps: ConfirmDeps, reviewId: string, to: string, oldName: string): Promise<string> {
+	for (let attempt = 1; attempt <= 3; attempt++) {
+		let read;
+		try {
+			read = await deps.backend.readNote(to);
+		} catch (e) {
+			return `failed: ${(e as Error).message}`;
+		}
+		if (read === null) return "failed: the note is not at its new path";
+		if (!read.validUtf8) return "failed: the note holds bytes that are not valid UTF-8";
+		let next: string | null;
+		try {
+			next = withAlias(read.content, oldName);
+		} catch (e) {
+			if (e instanceof SpliceError) return `failed: ${e.message}`;
+			throw e;
+		}
+		if (next === null) return `already there ("${oldName}" is in its aliases)`;
+		let applied;
+		try {
+			applied = await deps.backend.applyNote(to, read.content, next);
+		} catch (e) {
+			return `failed: ${(e as Error).message}`;
+		}
+		if (applied.status === "applied") {
+			try {
+				await deps.changeLog.append({ tool: "review", path: to, before: read.content, after: next, reviewId });
+			} catch (e) {
+				deps.log(`the change log entry for review ${reviewId}'s alias on ${to} could not be written: ${(e as Error).message}`);
+				return `added "${oldName}" (its change-log entry could not be written)`;
+			}
+			return `added "${oldName}"`;
+		}
+		if (applied.status === "open-and-dirty") return "failed: the note is open in Obsidian with unsaved typing where the alias goes";
+		if (applied.status === "not-found") return "failed: the note is not at its new path";
+	}
+	return "failed: the note kept changing on disk";
 }

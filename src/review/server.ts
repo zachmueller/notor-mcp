@@ -19,7 +19,9 @@
 //   GET  page.js, page.css, review-bundle.js
 //   GET  review.json       the notes, read from disk now (a note that changed since
 //                          staging is merged with the disk again), with a `loadId`
-//   POST confirm           {loadId, finals: string[]}: write, save the result, finish
+//   POST confirm           {loadId, finals: string[], moves?: boolean[]}: write, move
+//                          (`moves[i]` false rejects note i's move), save the result,
+//                          finish
 //   POST discard           {loadId}: mark the review discarded, write nothing, finish
 //   POST heartbeat         {loadId}: the page is still open (every 15 s)
 //   POST closing           {loadId}: the page is going away (closed, reloaded, navigated)
@@ -41,7 +43,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BackendError } from "../backend/types.js";
-import { confirmNotes, loadNotes, unresolved, type ConfirmDeps, type LoadedNote } from "./confirm.js";
+import { confirmMoves, confirmNotes, loadNotes, unresolved, type ConfirmDeps, type LoadedNote } from "./confirm.js";
 import { MARKER_DISK, MARKER_PROPOSED } from "./merge.js";
 import { discardReview, readReview, saveReview, type NoteResult, type Review } from "./store.js";
 
@@ -130,6 +132,22 @@ export interface PageNote {
 	/** Set when the note changed on disk after staging and was merged: how many conflicts. */
 	rebased: { conflicts: number } | null;
 	/** Why Confirm will not write this note, or null. */
+	problem: string | null;
+	/** The note's proposed move, with the files that link to it as the page loads. */
+	move?: PageMove;
+}
+
+export interface PageMove {
+	to: string;
+	/** The old name that goes into `aliases`, or null when no alias was asked for. */
+	alias: string | null;
+	/**
+	 * Every file that links to the note now, excluded ones too (the page is for the user),
+	 * with its real location when it lives outside the vault. Null when it could not be
+	 * read. Obsidian rewrites these links at Confirm; the list can change before then.
+	 */
+	backlinks: Array<{ path: string; real?: string }> | null;
+	/** Why the move would fail if confirmed now, or null. */
 	problem: string | null;
 }
 
@@ -249,17 +267,40 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 		const loadId = randomBytes(8).toString("hex");
 		loads.set(loadId, loaded);
 		alive();
-		const notes: PageNote[] = loaded.map(({ note, original, proposed, rebased, problem }) => ({
-			path: note.path,
-			original,
-			proposed,
-			isNew: note.baseContent === null,
-			rebased,
-			problem,
-		}));
+		const notes: PageNote[] = [];
+		for (const { note, disk, original, proposed, rebased, problem } of loaded) {
+			const page: PageNote = { path: note.path, original, proposed, isNew: note.baseContent === null, rebased, problem };
+			if (note.move) page.move = await pageMove(note.path, note.move, disk !== null);
+			notes.push(page);
+		}
 		// The page blocks Confirm while a note has an opening or closing marker line.
 		const markers = { disk: MARKER_DISK, proposed: MARKER_PROPOSED };
 		return { id: review.id, createdAt: review.createdAt, loadId, markers, notes };
+	}
+
+	/** What the page shows about a proposed move. Read errors are shown, not thrown. */
+	async function pageMove(from: string, move: { to: string; addAlias: boolean }, exists: boolean): Promise<PageMove> {
+		const alias = move.addAlias ? (from.split("/").pop() ?? from).replace(/\.md$/i, "") : null;
+		let backlinks: PageMove["backlinks"] = null;
+		let problem: string | null = null;
+		try {
+			if (exists) {
+				const root = await deps.backend.realpath("");
+				backlinks = [];
+				for (const p of await deps.backend.backlinks(from)) {
+					const real = await deps.backend.realpath(p);
+					backlinks.push(real === root || real.startsWith(`${root}/`) ? { path: p } : { path: p, real });
+				}
+			}
+			const there = await deps.backend.stat(move.to);
+			if (there.kind !== "missing") problem = `${there.path} exists now, so this move will fail.`;
+			else if (!(await deps.backend.linkUpdatesOn())) {
+				problem = `Obsidian's "Automatically update internal links" is off, so this move will fail. Turn it on in Settings → Files and links before you confirm.`;
+			}
+		} catch (e) {
+			deps.log(`review ${review.id}: could not look up the move of ${from}: ${(e as Error).message}`);
+		}
+		return { to: move.to, alias, backlinks, problem };
 	}
 
 	/** The checks both POSTs share. Returns the parsed body and the page load it names. */
@@ -320,6 +361,11 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 		if (!Array.isArray(finals) || finals.length !== loaded.length || !finals.every((f) => typeof f === "string")) {
 			throw new HttpError(400, `Expected "finals": one string per note (${loaded.length}).`);
 		}
+		// Undecided means kept, as for a chunk.
+		const moves = body["moves"] ?? loaded.map(() => true);
+		if (!Array.isArray(moves) || moves.length !== loaded.length || !moves.every((m) => typeof m === "boolean")) {
+			throw new HttpError(400, `Expected "moves": one true or false per note (${loaded.length}).`);
+		}
 		// The page never sends these; a backstop, so a marker is never written.
 		const left = unresolved(loaded, finals as string[]);
 		if (left.length > 0) throw new HttpError(400, `Conflict markers are left in ${left.join(", ")}. Nothing was written.`);
@@ -328,6 +374,7 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 		let results: NoteResult[];
 		try {
 			results = await confirmNotes(deps, review, loaded, finals as string[]);
+			await confirmMoves(deps, review, loaded, finals as string[], moves as boolean[], results);
 		} catch (e) {
 			// Nothing after the failing note was tried. Let the reviewer try again.
 			busy = false;

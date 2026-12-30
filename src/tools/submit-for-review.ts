@@ -20,6 +20,14 @@ export const description =
 
 export const inputSchema = {};
 
+/** " (new note)", " (move to X)", or both kinds of mark, for a note in a list. */
+export function noteMarks(n: { baseContent: string | null; proposedContent: string; move?: { to: string } | undefined }): string {
+	const marks: string[] = [];
+	if (n.baseContent === null) marks.push("new note");
+	if (n.move) marks.push(`${n.baseContent !== null && n.proposedContent === n.baseContent ? "" : "edits and "}move to ${n.move.to}`);
+	return marks.length > 0 ? ` (${marks.join(", ")})` : "";
+}
+
 const afterConfirm = (id: string) =>
 	`When the user confirms the review, a later notor-mcp response says so: then call get_review_result with review_id ${id}. Do not poll it in the meantime.`;
 
@@ -38,8 +46,10 @@ export async function run(ctx: ToolContext): Promise<ToolResult> {
 	const held: Array<{ path: string; holders: Holder[] }> = [];
 	try {
 		for (const o of staging.list()) {
-			const holders = await reviewHolders(ctx, o.path);
-			if (holders.length > 0) held.push({ path: o.path, holders });
+			for (const p of o.move ? [o.path, o.move.to] : [o.path]) {
+				const holders = await reviewHolders(ctx, p);
+				if (holders.length > 0) held.push({ path: p, holders });
+			}
 		}
 	} catch (e) {
 		return fail(`Nothing was submitted: notor-mcp could not check the pending reviews (${(e as Error).message}). The edits are still staged, NOT applied.`);
@@ -72,6 +82,7 @@ export async function run(ctx: ToolContext): Promise<ToolResult> {
 				baseContent: o.baseContent,
 				baseHash: o.baseHash,
 				proposedContent: o.proposedContent,
+				...(o.move ? { move: { ...o.move } } : {}),
 			})),
 			result: null,
 		});
@@ -86,7 +97,7 @@ export async function run(ctx: ToolContext): Promise<ToolResult> {
 	ctx.writes.submitted.add(review.id);
 	// In the background: the submit never waits for it (decided 2026-12-30).
 	void ctx.reviews.prune();
-	const list = batch.map((o) => `- ${o.path}${o.baseContent === null ? " (new note)" : ""}`);
+	const list = batch.map((o) => `- ${o.path}${noteMarks(o)}`);
 	const head =
 		`Submitted for review as ${review.id}: ${batch.length} note${batch.length === 1 ? "" : "s"}. NOT applied yet: ` +
 		`nothing is written until the user confirms the review in the browser.\n${list.join("\n")}`;

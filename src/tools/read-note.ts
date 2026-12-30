@@ -61,7 +61,11 @@ async function stagedWarning(ctx: ToolContext, overlay: Overlay): Promise<string
 	}
 	const disk = await ctx.backend.readNote(overlay.path);
 	const differs = disk?.content !== overlay.baseContent ? " The note on disk has changed since the edits were staged." : "";
-	return `⚠ This text includes ${edits} NOT yet applied: it is the staged version of ${overlay.path}, not the file on disk.${differs} read_note with raw=true returns the file on disk.`;
+	const move = overlay.move ? ` It also has a staged move to ${overlay.move.to}, NOT yet applied: until the user confirms it, the note is at ${overlay.path}.` : "";
+	if (overlay.edits === 0 && overlay.move) {
+		return `⚠ ${overlay.path} has a staged move to ${overlay.move.to}, NOT yet applied: until the user confirms it, the note is at ${overlay.path}. Its text has no staged edits.${differs}`;
+	}
+	return `⚠ This text includes ${edits} NOT yet applied: it is the staged version of ${overlay.path}, not the file on disk.${differs}${move} read_note with raw=true returns the file on disk.`;
 }
 
 export async function run(ctx: ToolContext, args: ReadNoteArgs): Promise<ToolResult> {
@@ -84,7 +88,11 @@ export async function run(ctx: ToolContext, args: ReadNoteArgs): Promise<ToolRes
 		content = read.content;
 		validUtf8 = read.validUtf8;
 		if (note.overlay) {
-			warnings.push(`⚠ This is the file on disk. ${note.path} also has staged edits NOT yet applied; read_note without raw shows them.`);
+			warnings.push(
+				note.overlay.edits === 0 && note.overlay.move
+					? `⚠ This is the file on disk. ${note.path} also has a staged move to ${note.overlay.move.to}, NOT yet applied.`
+					: `⚠ This is the file on disk. ${note.path} also has staged edits NOT yet applied; read_note without raw shows them.`,
+			);
 		}
 	}
 	// What write_note checks an overwrite against: the whole text returned (the staged

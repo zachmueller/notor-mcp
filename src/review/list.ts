@@ -60,7 +60,7 @@ export function describePending(items: readonly PendingReview[], options: Descri
 			serving ? `page open (process ${serving.pid})` : "page not open",
 			`${review.notes.length} note${review.notes.length === 1 ? "" : "s"}`,
 		];
-		const notes = review.notes.map((n) => `    ${n.path}${n.baseContent === null ? " (new note)" : ""}`);
+		const notes = review.notes.map((n) => `    ${n.path}${n.baseContent === null ? " (new note)" : ""}${n.move ? ` (move to ${n.move.to})` : ""}`);
 		return [`- ${review.id}: ${marks.join(", ")}`, ...notes].join("\n");
 	});
 }

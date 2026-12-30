@@ -25,8 +25,10 @@ export interface Overlay {
 	readonly baseHash: string | null;
 	/** The note as the staged edits leave it. */
 	proposedContent: string;
-	/** How many staged tool calls changed it. */
+	/** How many staged tool calls changed its text. A staged move alone leaves it at 0. */
 	edits: number;
+	/** A staged move, applied after the edits at Confirm (step 7). */
+	move?: { to: string; addAlias: boolean };
 }
 
 export type StageOutcome =
@@ -83,7 +85,7 @@ export class StagingArea {
 	stage(path: string, base: string | null, proposed: string): StageOutcome {
 		const existing = this.get(path);
 		if (existing) {
-			if (existing.baseContent !== null && proposed === existing.baseContent) {
+			if (existing.baseContent !== null && proposed === existing.baseContent && !existing.move) {
 				this.overlays.delete(existing.path);
 				return { status: "dropped" };
 			}
@@ -101,6 +103,49 @@ export class StagingArea {
 		};
 		this.overlays.set(path, overlay);
 		return { status: "staged", overlay };
+	}
+
+	/**
+	 * Stage a move of an existing note, or change or drop the one staged. `base` is the
+	 * note on disk, used when the note has no overlay yet (its proposed text is then the
+	 * base). `to === path` drops the move, and the overlay with it when nothing else is
+	 * staged. A staged new note is not moved: see `relocate`.
+	 */
+	stageMove(path: string, base: string, to: string, addAlias: boolean): { status: "staged"; overlay: Overlay } | { status: "dropped" } {
+		const existing = this.get(path);
+		if (to === path) {
+			if (!existing) return { status: "dropped" };
+			delete existing.move;
+			if (existing.baseContent !== null && existing.proposedContent === existing.baseContent) {
+				this.overlays.delete(existing.path);
+				return { status: "dropped" };
+			}
+			return { status: "staged", overlay: existing };
+		}
+		if (existing) {
+			existing.move = { to, addAlias };
+			return { status: "staged", overlay: existing };
+		}
+		const overlay: Overlay = { path, baseContent: base, baseHash: sha256(base), proposedContent: base, edits: 0, move: { to, addAlias } };
+		this.overlays.set(path, overlay);
+		return { status: "staged", overlay };
+	}
+
+	/** Give a staged new note another path. Nothing is on disk, so nothing moves. */
+	relocate(path: string, to: string): Overlay | undefined {
+		const overlay = this.get(path);
+		if (!overlay || overlay.baseContent !== null) return undefined;
+		this.overlays.delete(overlay.path);
+		const moved: Overlay = { ...overlay, path: to };
+		this.overlays.set(to, moved);
+		return moved;
+	}
+
+	/** The overlay whose staged move goes to `path` (folded), or undefined. */
+	movingTo(path: string): Overlay | undefined {
+		const wanted = fold(path);
+		for (const overlay of this.overlays.values()) if (overlay.move && fold(overlay.move.to) === wanted) return overlay;
+		return undefined;
 	}
 
 	/**
@@ -124,7 +169,7 @@ export class StagingArea {
 
 	/** Take every overlay out, as one batch. */
 	takeAll(): Overlay[] {
-		const all = this.list().map((o) => ({ ...o }));
+		const all = this.list().map((o) => ({ ...o, ...(o.move ? { move: { ...o.move } } : {}) }));
 		this.overlays.clear();
 		return all;
 	}

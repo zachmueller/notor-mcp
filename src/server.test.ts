@@ -128,7 +128,7 @@ describe("the MCP server", () => {
 		expect(instructions).toMatch(/a later notor-mcp response says so\. Then call get_review_result once with its id/);
 		expect(instructions).toContain("Don't poll it");
 		expect(instructions).toContain("never open, confirm or discard a review yourself");
-		expect(instructions).toContain('move_note applies only when the note and its new path are both under "ai/"');
+		expect(instructions).toContain('move_note applies at once when the note and its new path are both under "ai/"; any other move is STAGED');
 	});
 
 	it("applies a write over the protocol, and stages one outside autoApprovePaths", async () => {

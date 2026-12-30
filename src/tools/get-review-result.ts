@@ -16,6 +16,7 @@ import { z } from "zod";
 import { REVIEW_RESULT_MAX_CHARS } from "../limits.js";
 import { readReview, readServing, REVIEW_ID, ReviewFileError, type NoteResult, type Review, type ReviewResult } from "../review/store.js";
 import { fail, fitLines, notice, ok, type ToolContext, type ToolResult } from "./context.js";
+import { noteMarks } from "./submit-for-review.js";
 
 export const name = "get_review_result";
 export const description =
@@ -59,7 +60,7 @@ export async function run(ctx: ToolContext, args: Args): Promise<ToolResult> {
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 async function pending(ctx: ToolContext, review: Review): Promise<ToolResult> {
-	const list = review.notes.map((n) => `- ${n.path}${n.baseContent === null ? " (new note)" : ""}`);
+	const list = review.notes.map((n) => `- ${n.path}${noteMarks(n)}`);
 	const serving = await readServing(ctx.reviews.dir, review.id);
 	return ok(
 		`Review ${review.id} is pending: the user has not confirmed it yet, and nothing in it has been written. ` +
@@ -76,7 +77,7 @@ async function pending(ctx: ToolContext, review: Review): Promise<ToolResult> {
 
 function discarded(review: Review): ToolResult {
 	const how = review.discarded?.by === "command" ? "from the command line" : "on the review page";
-	const list = review.notes.map((n) => `- ${n.path}${n.baseContent === null ? " (new note)" : ""}`);
+	const list = review.notes.map((n) => `- ${n.path}${noteMarks(n)}`);
 	return ok(
 		`Review ${review.id} was discarded by the user at ${review.discarded?.at ?? "an unknown time"}, ${how}. ` +
 			`Nothing in it was written. ${plural(review.notes.length, "note")}:\n${list.join("\n")}`,
@@ -84,9 +85,38 @@ function discarded(review: Review): ToolResult {
 	);
 }
 
+/** The line under a note for its proposed move. */
+function moveLine(m: NonNullable<NoteResult["move"]>): string {
+	switch (m.status) {
+		case "applied": {
+			const links = m.rewritten === null || m.rewritten === undefined
+				? "which links were rewritten is not known"
+				: m.rewritten === 0 ? "no other file's links had to change" : `links rewritten in ${plural(m.rewritten, "file")}`;
+			const alias = m.alias ? `; alias: ${m.alias}` : "";
+			const warning = m.warning ? ` (${m.warning})` : "";
+			return `    move to ${m.to}: moved (${links}${alias})${warning}`;
+		}
+		case "rejected":
+			return `    move to ${m.to}: rejected, not moved`;
+		case "failed":
+			return `    move to ${m.to}: failed, not moved: ${m.reason ?? "no reason recorded"}`;
+	}
+}
+
+const MOVE_HINTS: Record<NonNullable<NoteResult["move"]>["status"], string> = {
+	applied: "moved: the note is at its new path now; use that path for it.",
+	rejected: "move rejected: the user did not want the note moved. Do not propose the move again unless the user asks.",
+	failed: "move failed: the note is still at its old path. Check both paths with read_note, and ask the user whether to stage the move again.",
+};
+
 function noteLine(n: NoteResult): string {
+	return n.move ? `${contentLine(n)}\n${moveLine(n.move)}` : contentLine(n);
+}
+
+function contentLine(n: NoteResult): string {
 	const warning = n.warning ? ` (${n.warning})` : "";
 	const rebased = n.rebased ? ", rebased onto changes made on disk after staging" : "";
+	if (n.moveOnly) return `- ${n.path}: no content changes`;
 	switch (n.status) {
 		case "applied":
 			return n.unchanged
@@ -116,9 +146,10 @@ function confirmed(review: Review, result: ReviewResult): ToolResult {
 	const head =
 		`Review ${review.id} was confirmed by the user at ${result.confirmedAt}. ` +
 		`${plural(results.length, "note")}:\n${results.map(noteLine).join("\n")}`;
-	const statuses = (["applied", "modified", "rejected", "failed"] as const).filter((s) => results.some((n) => n.status === s));
+	const statuses = (["applied", "modified", "rejected", "failed"] as const).filter((s) => results.some((n) => n.status === s && !n.moveOnly));
 	const hints = statuses.map((s) => HINTS[s]);
 	if (results.some((n) => n.rebased)) hints.push(REBASED_HINT);
+	for (const s of ["applied", "rejected", "failed"] as const) if (results.some((n) => n.move?.status === s)) hints.push(MOVE_HINTS[s]);
 
 	// Diffs share what is left of the budget, in order. A cut is reported in the notice.
 	const diffs: string[] = [];

@@ -6,16 +6,21 @@
 // `autoApprovePaths` and under `excludePaths`: the vault must stay consistent, and
 // those rewrites are not gated (design note, "Moves").
 //
-// Step 7 part 1 (decided 2026-12-30):
-// - A move applies only when the note AND its new path are under `autoApprovePaths`.
-//   Any other move is refused until staged moves exist (part 2).
+// Step 7 parts 1 and 2 (decided 2026-12-30):
+// - A move applies at once only when the note AND its new path are under
+//   `autoApprovePaths` and nothing is staged for the note. Any other move is staged in
+//   the note's overlay, with its edits if it has any, and the review page shows it. A
+//   second move of a staged note replaces its new path, and a move back to where it is
+//   drops it. A staged new note only gets its new path: nothing is on disk to move.
+// - Until the user confirms a staged move, the note keeps its old path: a tool call
+//   that names the new path is refused with a pointer to the old one.
 // - `new_path` is taken literally, like a create: `.md` is appended, and a trailing `/`
 //   or an existing folder is refused. There is no folder guessing.
 // - A pending review that holds the note or the new path refuses the move. A held or
 //   staged note that links to it does not: its links are rewritten on disk, and the
 //   result names it.
-// - A note with staged edits in this session is refused (only possible after a config
-//   change), and so is a new path that a staged new note has.
+// - A new path that a staged new note has, or that another staged move goes to, is
+//   refused.
 // - `add_alias` appends the old name to `aliases` through the line splice, as a second
 //   write after the move. The splice is tried on the note first, and a note whose alias
 //   could not be written refuses the whole call, so "moved, alias failed" only comes
@@ -23,16 +28,18 @@
 // - One change-log line per move; the alias is a line of its own.
 
 import path from "node:path";
-import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import type { MoveResult } from "../backend/types.js";
 import type { GateDecision } from "../gate.js";
 import { canonicalise, fold } from "../paths.js";
 import {
-	fail, fitLines, isResult, notice, reviewHolders, underReviewRefusal, type ToolContext, type ToolResult,
+	fail, fitLines, gateOptionsFor, isResult, notice, reviewHolders, underReviewRefusal, type ToolContext, type ToolResult,
 } from "./context.js";
-import { editWithRetry, resolvedNotice } from "./write.js";
-import { SpliceError, splitFrontmatter, yamlSplice } from "./yaml-splice.js";
+import { editWithRetry, movedHere, resolvedNotice, withNotes } from "./write.js";
+import { withAlias } from "./aliases.js";
+import { SpliceError } from "./yaml-splice.js";
+
+export { withAlias };
 
 export const name = "move_note";
 export const description = "Move and/or rename a note within the vault.";
@@ -64,33 +71,6 @@ type AliasPlan =
 	| { kind: "not-needed" }
 	| { kind: "already" }
 	| { kind: "add"; name: string };
-
-/**
- * The note's text with `name` appended to its `aliases`, as Notor does: a text value
- * becomes a list, empty entries are dropped, and a name that is there already is not
- * added twice. Null when it is there already. Throws `SpliceError` when the alias can't
- * be written.
- */
-export function withAlias(text: string, alias: string): string | null {
-	const fm = splitFrontmatter(text);
-	let data: unknown = null;
-	if (fm) {
-		try {
-			data = parseYaml(text.slice(fm.yamlStart, fm.yamlEnd).replace(/\r\n/g, "\n"));
-		} catch {
-			// yamlSplice gives the reason below.
-			data = null;
-		}
-	}
-	const raw = data !== null && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>)["aliases"] : undefined;
-	let aliases: string[];
-	if (raw === undefined || raw === null || raw === "") aliases = [];
-	else if (typeof raw === "string") aliases = [raw.trim()];
-	else if (Array.isArray(raw)) aliases = raw.filter((a) => a !== null && a !== undefined && a !== "").map((a) => String(a).trim());
-	else throw new SpliceError(`The note's "aliases" property is neither a list nor a text, so it was left alone.`);
-	if (aliases.includes(alias)) return null;
-	return yamlSplice(text, { set: { aliases: [...aliases, alias] }, remove: [] });
-}
 
 /** Gate the destination. Returns its canonical path and whether it is approved, or the refusal. */
 async function destination(ctx: ToolContext, input: string, source: string): Promise<{ path: string; approved: boolean } | ToolResult> {
@@ -128,47 +108,54 @@ async function destination(ctx: ToolContext, input: string, source: string): Pro
 }
 
 export async function run(ctx: ToolContext, args: MoveNoteArgs): Promise<ToolResult> {
-	// The note.
-	const source = await ctx.gate.checkNote(args.path);
+	// The note: on disk, or a staged new note.
+	const source = await ctx.gate.checkNote(args.path, gateOptionsFor(ctx, args.path));
 	if (source.decision === "excluded" || source.decision === "refused") return fail(`${source.message} ${NOTHING}`);
-	if (!source.exists) {
-		const staged = ctx.writes.staging.get(source.path);
-		return fail(
-			staged
-				? `${NOTHING} ${source.path} is a staged new note, NOT yet applied: it isn't in the vault, so it can't be moved yet.`
-				: `Note not found: ${source.path}`,
-		);
+	const overlay = ctx.writes.staging.get(source.path);
+	if (!source.exists && !overlay) {
+		const moving = movedHere(ctx, source.path);
+		return fail(moving ? `${NOTHING} ${moving}` : `Note not found: ${source.path}`);
 	}
-	const from = source.path;
+	const from = overlay?.path ?? source.path;
 	const notes = resolvedNotice(args.path, from);
+
+	// Back to where it is: the staged move is dropped.
+	const asGiven = canonicalise(args.new_path, "note");
+	if (overlay?.move && asGiven.ok && asGiven.path === from) {
+		return ctx.writes.staging.exclusive(from, async () => {
+			const outcome = ctx.writes.staging.stageMove(from, overlay.baseContent ?? "", from, false);
+			const left = outcome.status === "dropped" ? "Nothing is staged for it any more." : "Its staged edits are still staged, NOT applied.";
+			return withNotes(`Dropped the staged move of ${from}: it stays at ${from}. ${left} Nothing was written to the vault.`, notes);
+		});
+	}
 
 	// Its new path.
 	const dest = await destination(ctx, args.new_path, from);
 	if (isResult(dest)) return dest;
 	const to = dest.path;
-	if (source.decision !== "approved" || !dest.approved) {
-		const outside = source.decision !== "approved" ? from : to;
-		return fail(
-			`${NOTHING} ${outside} is outside the folders where writes apply at once (autoApprovePaths). ` +
-				`A move applies only when the note and its new path are both under them, and staging a move for the user's review is not built yet.`,
-		);
-	}
 
-	// Staged and held notes.
-	if (ctx.writes.staging.get(from)) {
-		return fail(`${NOTHING} ${from} has staged edits in this session. Submit them with submit_for_review, or drop them with discard_staged, first.`);
-	}
-	if (ctx.writes.staging.get(to)) {
-		return fail(`${NOTHING} A staged new note in this session already has the path ${to}.`);
-	}
+	// Another staged note in this session that has the new path already.
+	const there = ctx.writes.staging.get(to);
+	if (there && there !== overlay) return fail(`${NOTHING} A staged new note in this session already has the path ${to}.`);
+	const movingThere = ctx.writes.staging.movingTo(to);
+	if (movingThere && movingThere !== overlay) return fail(`${NOTHING} A staged move of ${movingThere.path} in this session already goes to ${to}.`);
+
+	// A move applies at once only when both paths are approved and nothing is staged
+	// for the note; otherwise it is staged for the user's review.
+	const bothApproved = source.decision === "approved" && dest.approved;
+	const now = bothApproved && !overlay;
+
+	// Pending reviews that hold either path.
 	for (const p of [from, to]) {
 		try {
 			const holders = await reviewHolders(ctx, p);
-			if (holders.length > 0) return underReviewRefusal(ctx, p, holders, NOTHING);
+			if (holders.length > 0) return underReviewRefusal(ctx, p, holders, now ? NOTHING : "Nothing was staged or moved.");
 		} catch (e) {
 			return fail(`${NOTHING} notor-mcp could not check whether ${p} is in a pending review: ${(e as Error).message}`);
 		}
 	}
+
+	if (!now) return stagedMove(ctx, args, from, to, bothApproved ? "staged" : "outside", source.decision !== "approved" ? from : to, notes);
 
 	// The note's text, for the change log, and the alias tried before anything moves.
 	const read = await ctx.backend.readNote(from);
@@ -309,4 +296,73 @@ async function addAlias(ctx: ToolContext, to: string, oldName: string, plan: Ali
 	if (isResult(outcome)) return `Alias: failed: ${outcome.blocks[0] ?? "unknown"} The note was moved; add the alias with update_frontmatter if it is still wanted.`;
 	if (outcome.status === "unchanged") return `Alias: already there ("${oldName}" is in its aliases).`;
 	return `Alias: added "${oldName}" to its aliases.`;
+}
+
+/**
+ * Stage a move instead of making it (step 7 part 2): the note's overlay gets the move,
+ * and the review page shows it. A staged new note only gets its new path: nothing is on
+ * disk to move.
+ */
+async function stagedMove(
+	ctx: ToolContext,
+	args: MoveNoteArgs,
+	from: string,
+	to: string,
+	why: "outside" | "staged",
+	outside: string,
+	notes: string[],
+): Promise<ToolResult> {
+	return ctx.writes.staging.exclusive(from, async () => {
+		const overlay = ctx.writes.staging.get(from);
+		if (overlay?.baseContent === null) {
+			ctx.writes.staging.relocate(from, to);
+			ctx.writes.reads.move(from, to);
+			if (args.add_alias) notes.push("add_alias does nothing for a new note: it has no old name anyone links to.");
+			return withNotes(
+				`NOT applied — call submit_for_review. The staged new note ${from} is now staged at ${to} instead. Nothing was written to the vault.`,
+				notes,
+			);
+		}
+
+		// The text the note will have when the move runs: its staged version, or the disk.
+		let base: string;
+		let current: string;
+		if (overlay) {
+			base = overlay.baseContent;
+			current = overlay.proposedContent;
+		} else {
+			const read = await ctx.backend.readNote(from);
+			if (read === null) return fail(`Note not found: ${from}`);
+			if (!read.validUtf8 && args.add_alias) {
+				return fail(`Nothing was staged. ${from} holds bytes that are not valid UTF-8, so notor-mcp can't add the alias to it. Move it without add_alias.`);
+			}
+			base = read.content;
+			current = read.content;
+		}
+		const oldName = basename(from);
+		const addAlias = args.add_alias === true && oldName !== basename(to);
+		if (addAlias) {
+			try {
+				withAlias(current, oldName);
+			} catch (e) {
+				if (!(e instanceof SpliceError)) throw e;
+				return fail(`Nothing was staged. add_alias can't add "${oldName}" to ${from}: ${e.message} Fix the frontmatter, or move it without add_alias.`);
+			}
+		}
+		const outcome = ctx.writes.staging.stageMove(from, base, to, addAlias);
+		const staged = outcome.status === "staged" ? outcome.overlay : undefined;
+		const edits = staged && staged.edits > 0 ? ` It also has ${staged.edits === 1 ? "1 staged edit" : `${staged.edits} staged edits`}.` : "";
+		const reason =
+			why === "outside"
+				? `${outside} is outside the folders where moves apply at once (autoApprovePaths), so the user reviews it first`
+				: staged && staged.edits > 0
+					? `${from} has staged edits, so its move waits for the user's review with them`
+					: `${from} already had a staged move, so the new one waits for the user's review too`;
+		const alias = addAlias ? `, adding "${oldName}" to its aliases` : "";
+		return withNotes(
+			`NOT applied — call submit_for_review. Staged a move of ${from} to ${to}${alias}.${edits} ` +
+				`Nothing was moved: ${reason}. Until the user confirms it, the note stays at ${from}: use that path for it.`,
+			notes,
+		);
+	});
 }

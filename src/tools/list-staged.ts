@@ -33,7 +33,14 @@ export async function run(ctx: ToolContext): Promise<ToolResult> {
 			? "Nothing is staged in this session."
 			: `Staged in this session, NOT applied and not submitted: ${plural(overlays.length, "note")}\n` +
 				capped(
-					overlays.map((o) => `- ${o.path} (${o.baseContent === null ? "new note, " : ""}${plural(o.edits, "staged edit")})`),
+					overlays.map((o) => {
+						const parts = [
+							...(o.baseContent === null ? ["new note"] : []),
+							...(o.edits > 0 || !o.move ? [plural(o.edits, "staged edit")] : []),
+							...(o.move ? [`move to ${o.move.to}`] : []),
+						];
+						return `- ${o.path} (${parts.join(", ")})`;
+					}),
 					LIST_MAX_CHARS / 2,
 					"notes",
 				).join("\n");

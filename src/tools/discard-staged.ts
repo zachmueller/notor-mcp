@@ -53,7 +53,7 @@ export async function run(ctx: ToolContext, args: Args): Promise<ToolResult> {
 			missed.push(`${input}: nothing is staged for it`);
 		} else {
 			ctx.writes.reads.forget(outcome.path);
-			dropped.push(`- ${outcome.path}${outcome.baseContent === null ? " (new note)" : ""}`);
+			dropped.push(`- ${outcome.path}${outcome.baseContent === null ? " (new note)" : ""}${outcome.move ? ` (and its staged move to ${outcome.move.to})` : ""}`);
 		}
 	}
 

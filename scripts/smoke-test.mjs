@@ -332,6 +332,7 @@ async function moveChecks(server) {
 	try {
 		await evalValue("app.vault.setConfig('alwaysUpdateLinks', true); return null;");
 		await moveChecksWithLinkUpdates(server);
+		await stagedMoveChecks(server);
 	} finally {
 		await evalValue("app.vault.setConfig('alwaysUpdateLinks', P.v); return null;", { v: original });
 	}
@@ -398,8 +399,17 @@ async function moveChecksWithLinkUpdates({ call }) {
 	);
 
 	// ── refusals ─────────────────────────────────────────────────────────────────
+	// A new path outside the approved folder stages the move (part 2), which is dropped again.
+	r = await call("move_note", { path: `${A}/moved/Renamed`, new_path: `${M}/Out.md` });
+	check(
+		"move_note to a new path outside the approved folder stages the move, and nothing moves",
+		!r.isError && r.blocks[0].startsWith("NOT applied — call submit_for_review. Staged a move of") && (await exists(`${A}/moved/Renamed.md`)) && !(await exists(`${M}/Out.md`)),
+		j(r.blocks[0]),
+	);
+	r = await call("discard_staged", {});
+	check("...and discard_staged drops it", !r.isError && r.blocks[0].endsWith(`- ${A}/moved/Renamed.md (and its staged move to ${M}/Out.md)`), j(r.blocks));
+
 	const refusals = [
-		["a new path outside the approved folder", { path: `${A}/moved/Renamed`, new_path: `${M}/Out.md` }, /is outside the folders where writes apply at once/],
 		["a folder path", { path: `${A}/moved/Renamed`, new_path: `${A}/` }, /is a folder path\. Give the full new path/],
 		["an existing note in another case", { path: `${A}/moved/Renamed`, new_path: `${A}/plan.md` }, /already exists/],
 		["an excluded new path", { path: `${A}/moved/Renamed`, new_path: `${DIR}/excluded/X.md` }, /excludePaths.*Nothing was moved\./s],
@@ -417,7 +427,99 @@ async function moveChecksWithLinkUpdates({ call }) {
 		r.isError && /"Automatically update internal links" is off/.test(r.text) && (await exists(`${A}/moved/Renamed.md`)) && !(await exists(`${A}/Again.md`)),
 		`${r.ms} ms ${r.text}`,
 	);
+	await evalValue("app.vault.setConfig('alwaysUpdateLinks', true); return null;");
 	check("...and no further change-log lines were written", (await changeLines()).length === changesBefore + 2);
+}
+
+/**
+ * Staged moves (step 7 part 2), through the real review process: one move kept with an
+ * edit and an alias, one rejected. Confirm writes the edit, then moves, then adds the alias.
+ */
+async function stagedMoveChecks({ call }) {
+	const S = `${DIR}/staged`;
+	const M = `${DIR}/moves`;
+	const fixtures = {
+		[`${S}/Moving.md`]: "# Moving\n\nBody.\n",
+		[`${S}/Stay.md`]: "stay\n",
+		[`${M}/Links to moving.md`]: "See [[Moving]] and [[Stay]].\n",
+	};
+	for (const [rel, content] of Object.entries(fixtures)) await fs.writeFile(path.join(root, rel), content);
+	await waitFor("the staged-move fixtures' links to be resolved", () =>
+		evalValue("const r = app.metadataCache.resolvedLinks[P.from]; return !!(r && r[P.a] && r[P.b]);", { from: `${M}/Links to moving.md`, a: `${S}/Moving.md`, b: `${S}/Stay.md` }),
+	);
+
+	let r = await call("move_note", { path: `${S}/Moving`, new_path: `${S}/archive/Moved`, add_alias: true });
+	check(
+		"move_note outside the approved folder stages the move: NOT applied, nothing moves",
+		!r.isError && r.blocks[0].startsWith(`NOT applied — call submit_for_review. Staged a move of ${S}/Moving.md to ${S}/archive/Moved.md, adding "Moving" to its aliases.`) &&
+			(await exists(`${S}/Moving.md`)) && !(await exists(`${S}/archive/Moved.md`)),
+		j(r.blocks[0]),
+	);
+	r = await call("replace_in_note", { path: `${S}/Moving`, changes: [{ old_text: "Body.", new_text: "Body, edited." }] });
+	check("...an edit to it is staged with the move", !r.isError && /\(1 staged edit in all, and a staged move to /.test(r.blocks[0]), j(r.blocks[0]));
+	r = await call("read_note", { path: `${S}/archive/Moved` });
+	check("...and read_note on the new path points at the old one", r.isError && /is the new path of a staged move of .*Moving\.md/.test(r.text), r.text);
+	await call("move_note", { path: `${S}/Stay`, new_path: `${S}/archive/Stay` });
+
+	const changesBefore = (await changeLines()).length;
+	r = await call("submit_for_review", {});
+	const id = /as (r-[0-9a-z]+)/.exec(r.blocks[0])?.[1];
+	check(
+		"submit_for_review lists the notes with their moves",
+		!!id && r.blocks[0].includes(`- ${S}/Moving.md (edits and move to ${S}/archive/Moved.md)`) && r.blocks[0].includes(`- ${S}/Stay.md (move to ${S}/archive/Stay.md)`),
+		j(r.blocks[0]),
+	);
+	if (!id) return;
+	const serving = JSON.parse(await fs.readFile(path.join(baseConfig.reviewsDir, `${id}.serving.json`), "utf8"));
+	const { url } = serving;
+	const port = new URL(url).port;
+	const data = JSON.parse((await httpRequest(`${url}review.json`)).body);
+	const moving = data.notes.find((n) => n.path === `${S}/Moving.md`);
+	check(
+		"the page data shows the move, its alias and the file that links to the note",
+		j(moving?.move) === j({ to: `${S}/archive/Moved.md`, alias: "Moving", backlinks: [{ path: `${M}/Links to moving.md` }], problem: null }),
+		j(moving?.move),
+	);
+
+	const t0 = performance.now();
+	const confirm = await httpRequest(`${url}confirm`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", Origin: `http://127.0.0.1:${port}` },
+		body: j({ loadId: data.loadId, finals: data.notes.map((n) => n.proposed), moves: data.notes.map((n) => n.path === `${S}/Moving.md`) }),
+	});
+	const ms = Math.round(performance.now() - t0);
+	const result = confirm.status === 200 ? JSON.parse(confirm.body) : { notes: [] };
+	check(
+		"Confirm writes the edit, moves the kept one with its alias, and leaves the rejected one",
+		j(result.notes.map((n) => [n.path.slice(S.length + 1), n.status, n.move?.status, n.move?.rewritten, n.move?.alias])) ===
+			j([["Moving.md", "applied", "applied", 1, 'added "Moving"'], ["Stay.md", "applied", "rejected", undefined, undefined]]),
+		`${ms} ms; ${confirm.status} ${j(result.notes)}`,
+	);
+	check(
+		"...the disk has the edited note at its new path with the alias, the link rewritten, and the rejected note in place",
+		!(await exists(`${S}/Moving.md`)) &&
+			(await disk(`${S}/archive/Moved.md`)) === "---\naliases:\n  - Moving\n---\n# Moving\n\nBody, edited.\n" &&
+			(await disk(`${M}/Links to moving.md`)) === "See [[Moved]] and [[Stay]].\n" &&
+			(await exists(`${S}/Stay.md`)) && !(await exists(`${S}/archive/Stay.md`)),
+		j([await disk(`${S}/archive/Moved.md`).catch(() => null), await disk(`${M}/Links to moving.md`)]),
+	);
+	const logged = (await changeLines()).slice(changesBefore);
+	check(
+		"...the change log has the edit, the move and the alias, each with the review id",
+		j(logged.map((l) => [l.tool, l.path.slice(DIR.length + 1), l.newPath?.slice(DIR.length + 1) ?? null, l.reviewId === id])) ===
+			j([["review", "staged/Moving.md", null, true], ["review", "staged/Moving.md", "staged/archive/Moved.md", true], ["review", "staged/archive/Moved.md", null, true]]) &&
+			j(logged[1].rewritten) === j([`${M}/Links to moving.md`]),
+		j(logged.map((l) => ({ ...l, diff: l.diff ? "…" : undefined }))),
+	);
+	await waitFor("the review process to exit", async () => pidGone(serving.pid), 10_000).catch(() => {});
+	check("...and the review process has exited", pidGone(serving.pid));
+	r = await call("get_review_result", { review_id: id });
+	check(
+		"get_review_result gives each move's outcome under its note",
+		r.blocks[0].includes(`- ${S}/Moving.md: applied as proposed\n    move to ${S}/archive/Moved.md: moved (links rewritten in 1 file; alias: added "Moving")`) &&
+			r.blocks[0].includes(`- ${S}/Stay.md: no content changes\n    move to ${S}/archive/Stay.md: rejected, not moved`),
+		j(r.blocks[0]),
+	);
 }
 
 // ── Staging, submit_for_review, and Confirm in the review process ─────────────────

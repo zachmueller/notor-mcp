@@ -39,17 +39,34 @@ export async function writableNote(
 	if (decision.decision === "excluded" || decision.decision === "refused") {
 		return fail(`${decision.message} Nothing was written.`);
 	}
-	const overlay = decision.decision === "gated" ? ctx.writes.staging.get(decision.path) : undefined;
+	// A note with anything staged takes every write into its overlay, even under an
+	// approved path: once a move is staged, an edit applied on disk would land under a
+	// base the review page doesn't show (decided 2026-12-30).
+	const overlay = ctx.writes.staging.get(decision.path);
 	const path = overlay?.path ?? decision.path;
-	const nothing = decision.decision === "approved" ? "Nothing was written." : "Nothing was staged or written.";
+	const approved = decision.decision === "approved" && !overlay;
+	const nothing = approved ? "Nothing was written." : "Nothing was staged or written.";
+	const moving = overlay ? undefined : movedHere(ctx, path);
+	if (moving) return fail(`${nothing} ${moving}`);
 	try {
 		const holders = await reviewHolders(ctx, path);
 		if (holders.length > 0) return underReviewRefusal(ctx, path, holders, nothing);
 	} catch (e) {
 		return fail(`${nothing} notor-mcp could not check whether ${path} is in a pending review: ${(e as Error).message}`);
 	}
-	if (decision.decision === "approved") return { decision: "approved", path, exists: decision.exists };
+	if (approved) return { decision: "approved", path, exists: decision.exists };
 	return { decision: "gated", path, exists: decision.exists, overlay };
+}
+
+/**
+ * When `path` is where a staged move in this session goes, the sentence that says to
+ * use the note's current path instead; otherwise undefined. Until the user confirms
+ * the move, the note keeps its old path (design note, "Moves").
+ */
+export function movedHere(ctx: ToolContext, path: string): string | undefined {
+	const from = ctx.writes.staging.movingTo(path);
+	if (!from) return undefined;
+	return `${path} is the new path of a staged move of ${from.path}, NOT yet applied: until the user confirms it, the note is at ${from.path}. Use that path for it.`;
 }
 
 /**
@@ -96,10 +113,13 @@ export function stageEdit(
 	}
 	const { overlay } = outcome;
 	const edits = overlay.edits === 1 ? "1 staged edit" : `${overlay.edits} staged edits`;
+	const move = overlay.move ? `, and a staged move to ${overlay.move.to}` : "";
+	const why = overlay.move
+		? `${path} has a staged move, so every edit to it waits for the user's review too`
+		: `${path} is outside the folders where writes apply at once (autoApprovePaths), so the user reviews it first`;
 	return withNotes(
-		`NOT applied — call submit_for_review. Staged ${what} for ${path} (${overlay.baseContent === null ? "a new note, " : ""}${edits} in all). ` +
-			`Nothing was written to the vault: ${path} is outside the folders where writes apply at once (autoApprovePaths), so the user reviews it first. ` +
-			`read_note shows the staged version.`,
+		`NOT applied — call submit_for_review. Staged ${what} for ${path} (${overlay.baseContent === null ? "a new note, " : ""}${edits} in all${move}). ` +
+			`Nothing was written to the vault: ${why}. read_note shows the staged version.`,
 		notes,
 	);
 }

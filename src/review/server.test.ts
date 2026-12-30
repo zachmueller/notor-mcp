@@ -333,3 +333,79 @@ describe("the review server", () => {
 		await expect(startReviewServer({ review: { ...review, status: "confirmed" }, reviewsDir, deps })).rejects.toThrow(/is confirmed, not pending/);
 	});
 });
+
+describe("the review server: proposed moves", () => {
+	async function moveSetup(linkUpdates = true) {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "notor-mcp-review-move-test-"));
+		cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+		const reviewsDir = path.join(root, "reviews");
+		const backend = new FakeVaultBackend({
+			root: "/vault",
+			files: { "notes/A.md": "a\n", "notes/Links.md": "[[A]]\n", "repo/Doc.md": "[[A]]\n", "notes/Taken.md": "t\n" },
+			symlinks: { repo: "/work/repo" },
+		});
+		backend.linkUpdates = linkUpdates;
+		const review = await createReview(reviewsDir, {
+			version: 1, status: "pending", createdAt: "2026-12-30T12:00:00.000Z", session: "s-test", vault: "test-vault", result: null,
+			notes: [
+				{ path: "notes/A.md", baseContent: "a\n", baseHash: null, proposedContent: "a\n", move: { to: "notes/Moved.md", addAlias: true } },
+				{ path: "notes/Links.md", baseContent: "[[A]]\n", baseHash: null, proposedContent: "[[A]] and more\n", move: { to: "notes/Taken.md", addAlias: false } },
+			],
+		});
+		const deps = { backend, gate: new PathGate({ autoApprovePaths: [], excludePaths: [] }, backend), changeLog: new MemoryChangeLog(), log: () => {} };
+		const running = await startReviewServer({ review, reviewsDir, deps, token: TOKEN });
+		cleanups.push(() => running.close());
+		const host = `127.0.0.1:${running.port}`;
+		const call = (name: string, body?: unknown) =>
+			new Promise<{ status: number; body: string }>((resolve, reject) => {
+				const req = http.request(
+					{
+						host: "127.0.0.1", port: running.port, path: `/r/${TOKEN}/${name}`, method: body === undefined ? "GET" : "POST",
+						headers: { Host: host, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+					},
+					(res) => {
+						let data = "";
+						res.setEncoding("utf8");
+						res.on("data", (d: string) => { data += d; });
+						res.on("end", () => resolve({ status: res.statusCode ?? 0, body: data }));
+					},
+				);
+				req.on("error", reject);
+				req.end(body === undefined ? undefined : JSON.stringify(body));
+			});
+		return { call, backend, reviewsDir, review, running };
+	}
+
+	it("shows each move with its alias, the files that link to the note (real path outside the vault), and what would fail", async () => {
+		const { call } = await moveSetup();
+		const data = JSON.parse((await call("review.json")).body) as { notes: Array<{ move?: unknown }> };
+		expect(data.notes[0]?.move).toEqual({
+			to: "notes/Moved.md", alias: "A",
+			backlinks: [{ path: "notes/Links.md" }, { path: "repo/Doc.md", real: "/work/repo/Doc.md" }],
+			problem: null,
+		});
+		expect(data.notes[1]?.move).toEqual({ to: "notes/Taken.md", alias: null, backlinks: [], problem: "notes/Taken.md exists now, so this move will fail." });
+	});
+
+	it("says on the page that the moves will fail while the link setting is off", async () => {
+		const { call } = await moveSetup(false);
+		const data = JSON.parse((await call("review.json")).body) as { notes: Array<{ move?: { problem: string | null } }> };
+		expect(data.notes[0]?.move?.problem).toMatch(/"Automatically update internal links" is off, so this move will fail/);
+	});
+
+	it("runs the kept moves after the edits, leaves a rejected one, and saves both outcomes", async () => {
+		const { call, backend, reviewsDir, review, running } = await moveSetup();
+		const { loadId } = JSON.parse((await call("review.json")).body) as { loadId: string };
+		expect((await call("confirm", { loadId, finals: ["a\n", "[[A]] and more\n"], moves: [true] })).status).toBe(400);
+		const res = await call("confirm", { loadId, finals: ["a\n", "[[A]] and more\n"], moves: [true, false] });
+		expect(res.status).toBe(200);
+		await running.done;
+		expect(backend.moves).toEqual([{ from: "notes/A.md", to: "notes/Moved.md" }]);
+		expect((await backend.readNote("notes/Links.md"))?.content).toBe("[[Moved]] and more\n");
+		const saved = await readReview(reviewsDir, review.id);
+		expect(saved?.result?.notes.map((n) => n.move)).toEqual([
+			{ to: "notes/Moved.md", status: "applied", rewritten: 2, alias: 'added "A"' },
+			{ to: "notes/Taken.md", status: "rejected" },
+		]);
+	});
+});

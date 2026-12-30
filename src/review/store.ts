@@ -23,6 +23,14 @@ export const REVIEW_FILE_VERSION = 1;
 /** A review id as `submit_for_review` makes them. Checked before any id becomes a path. */
 export const REVIEW_ID = /^r-[0-9a-z]{4,12}$/;
 
+/** A proposed move of a note (step 7). Optional, so the file stays version 1. */
+export interface ReviewMove {
+	/** The new path, canonical, ending in `.md`. */
+	to: string;
+	/** Add the old name to the note's `aliases` after the move. */
+	addAlias: boolean;
+}
+
 export interface ReviewNote {
 	/** Vault path in the indexed case. */
 	path: string;
@@ -30,6 +38,8 @@ export interface ReviewNote {
 	baseContent: string | null;
 	baseHash: string | null;
 	proposedContent: string;
+	/** A proposed move, applied after every note's edits. */
+	move?: ReviewMove;
 }
 
 /**
@@ -52,6 +62,24 @@ export interface NoteResult {
 	rebased?: boolean;
 	/** `applied` with nothing to write: the disk already had every proposed change. */
 	unchanged?: boolean;
+	/** The note had only a move, no edits: no text was written. */
+	moveOnly?: boolean;
+	/** What happened to the note's proposed move, when it had one. */
+	move?: MoveOutcome;
+}
+
+/** A proposed move at Confirm: its own `applied` / `rejected` / `failed`. */
+export interface MoveOutcome {
+	to: string;
+	status: "applied" | "rejected" | "failed";
+	/** Why a move failed. */
+	reason?: string;
+	/** How many files Obsidian rewrote the links in, or null when that is not known. */
+	rewritten?: number | null;
+	/** What happened to the alias, when one was asked for: "added", "already there", "not needed" or "failed: …". */
+	alias?: string;
+	/** Something to know about a move that happened (its change-log line is missing). */
+	warning?: string;
 }
 
 export interface ReviewResult {
@@ -194,6 +222,10 @@ function checkReview(raw: unknown, file: string, id: string): Review {
 		if (typeof n !== "object" || n === null || !isString(note["path"]) || !isStringOrNull(note["baseContent"]) ||
 			!isStringOrNull(note["baseHash"]) || !isString(note["proposedContent"])) {
 			bad(`note ${i + 1} is incomplete`);
+		}
+		const move = note["move"] as Record<string, unknown> | undefined;
+		if (move !== undefined && (typeof move !== "object" || move === null || !isString(move["to"]) || typeof move["addAlias"] !== "boolean")) {
+			bad(`note ${i + 1} has a malformed move`);
 		}
 	}
 	if (r["result"] !== null && (typeof r["result"] !== "object" || !Array.isArray((r["result"] as Record<string, unknown>)["notes"]))) {

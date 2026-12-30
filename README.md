@@ -10,9 +10,10 @@ review step for anything outside the folders you trust it with.
 > approved paths are staged, `submit_for_review` opens a bare-bones review page that
 > merges a note changed on disk since staging, and `get_review_result` reports what the
 > user confirmed. `list_staged` and `discard_staged` list and drop staged edits and
-> pending reviews. `move_note` moves a note when it and its new path are both under
-> approved paths, and Obsidian rewrites the links to it across the vault. Not built
-> yet: staged moves for review.
+> pending reviews. `move_note` moves a note at once when it and its new path are both
+> under approved paths, and stages any other move for the same review, where each move
+> can be kept or rejected on its own; Obsidian rewrites the links to a moved note across
+> the vault.
 
 ## Idea
 

@@ -221,3 +221,35 @@ describe("get_review_result for rebased notes", () => {
 		expect(r.blocks).toHaveLength(3);
 	});
 });
+
+describe("get_review_result: moves", () => {
+	it("gives each move's outcome under its note, and one hint per move status", async () => {
+		const { submit, confirm, get } = await setup();
+		const review = await submit({
+			notes: [
+				{ path: "notes/A.md", baseContent: "a\n", baseHash: "h", proposedContent: "a\n", move: { to: "notes/B.md", addAlias: true } },
+				{ path: "notes/C.md", baseContent: "c\n", baseHash: "h", proposedContent: "C\n", move: { to: "notes/D.md", addAlias: false } },
+				{ path: "notes/E.md", baseContent: "e\n", baseHash: "h", proposedContent: "e\n", move: { to: "notes/F.md", addAlias: false } },
+			],
+		});
+		expect((await get(review.id)).blocks[0]).toMatch(/\n- notes\/A\.md \(move to notes\/B\.md\)\n- notes\/C\.md \(edits and move to notes\/D\.md\)\n/);
+		await confirm(review, [
+			{ path: "notes/A.md", status: "applied", moveOnly: true, move: { to: "notes/B.md", status: "applied", rewritten: 3, alias: 'added "A"' } },
+			{ path: "notes/C.md", status: "applied", move: { to: "notes/D.md", status: "rejected" } },
+			{ path: "notes/E.md", status: "applied", moveOnly: true, move: { to: "notes/F.md", status: "failed", reason: "notes/F.md exists now, so the note was not moved." } },
+		]);
+		const r = await get(review.id);
+		expect(r.blocks[0]).toBe(
+			`Review ${review.id} was confirmed by the user at 2026-12-30T10:00:00.000Z. 3 notes:\n` +
+				"- notes/A.md: no content changes\n    move to notes/B.md: moved (links rewritten in 3 files; alias: added \"A\")\n" +
+				"- notes/C.md: applied as proposed\n    move to notes/D.md: rejected, not moved\n" +
+				"- notes/E.md: no content changes\n    move to notes/F.md: failed, not moved: notes/F.md exists now, so the note was not moved.",
+		);
+		expect(r.blocks.at(-1)).toBe(
+			"[notor-mcp] applied: written exactly as proposed.\n" +
+				"[notor-mcp] moved: the note is at its new path now; use that path for it.\n" +
+				"[notor-mcp] move rejected: the user did not want the note moved. Do not propose the move again unless the user asks.\n" +
+				"[notor-mcp] move failed: the note is still at its old path. Check both paths with read_note, and ask the user whether to stage the move again.",
+		);
+	});
+});

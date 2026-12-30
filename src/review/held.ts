@@ -85,7 +85,9 @@ export class PendingNotes {
 		let entry: Entry;
 		try {
 			const review = await readReview(dir, id);
-			entry = { stamp, summary: review && { status: review.status, vault: review.vault, paths: review.notes.map((n) => n.path) } };
+			// A proposed move holds its new path too, so no session creates a note there meanwhile.
+			const paths = review?.notes.flatMap((n) => (n.move ? [n.path, n.move.to] : [n.path])) ?? [];
+			entry = { stamp, summary: review && { status: review.status, vault: review.vault, paths } };
 		} catch (e) {
 			log(`review ${id} could not be read, so the notes it holds are not known: ${(e as Error).message}`);
 			entry = { stamp, summary: null };

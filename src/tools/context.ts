@@ -130,8 +130,14 @@ export async function readableNote(
 ): Promise<{ path: string; exists: boolean; overlay: Overlay | undefined; underReview: string | null } | ToolResult> {
 	const decision = await ctx.gate.checkNote(input, gateOptionsFor(ctx, input));
 	if (decision.decision === "excluded" || decision.decision === "refused") return fail(decision.message);
-	const overlay = decision.decision === "gated" ? ctx.writes.staging.get(decision.path) : undefined;
-	if (!decision.exists && !overlay) return fail(`Note not found: ${decision.path}`);
+	const overlay = ctx.writes.staging.get(decision.path);
+	if (!decision.exists && !overlay) {
+		const from = ctx.writes.staging.movingTo(decision.path);
+		if (from) {
+			return fail(`Note not found: ${decision.path} is the new path of a staged move of ${from.path}, NOT yet applied. Until the user confirms it, the note is at ${from.path}: read it there.`);
+		}
+		return fail(`Note not found: ${decision.path}`);
+	}
 	const path = overlay?.path ?? decision.path;
 	return { path, exists: decision.exists, overlay, underReview: await reviewWarning(ctx, path) };
 }
