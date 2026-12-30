@@ -30,6 +30,7 @@
 // The CLI client hangs on about 1 call in 400, so a few of them should hit it.
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -163,6 +164,8 @@ const notes = {
 	"staged/Fm.md": "---\n# a comment\nstatus: draft\n---\nbody\n",
 	"staged/Reject.md": "keep me\n",
 	"staged/Stale.md": "stale base\n",
+	"staged/Merge.md": "# Merge\n\nFirst paragraph.\n\nSecond paragraph.\n",
+	"staged/Clash.md": "Only paragraph.\n",
 };
 
 const tmpBase = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "notor-mcp-smoke-")));
@@ -383,9 +386,6 @@ async function stagingChecks({ call }) {
 	r = await call("list_vault", { path: S });
 	check("every response carries the reminder while anything is staged, also a read-only tool's", reminderCount(r) === 5, j(r.blocks.at(-1)));
 
-	// The user changes one note on disk after its edit was staged.
-	await fs.writeFile(path.join(root, S, "Stale.md"), "the user changed this\n");
-
 	// ── submit_for_review ────────────────────────────────────────────────────────
 	r = await call("submit_for_review", {});
 	const id = /^Submitted for review as (r-[0-9a-z]{4}): 5 notes\./.exec(r.blocks[0])?.[1];
@@ -448,17 +448,20 @@ async function stagingChecks({ call }) {
 	const data = JSON.parse((await httpRequest(`${url}review.json`)).body);
 	const byPath = Object.fromEntries(data.notes.map((n, i) => [n.path, { ...n, i }]));
 	check(
-		"the page data marks the note that changed on disk, and nothing else",
-		data.notes.length === 5 && /changed on disk/.test(byPath[`${S}/Stale.md`]?.problem ?? "") &&
-			data.notes.filter((n) => n.problem).length === 1 && byPath[`${S}/New note.md`]?.isNew === true,
-		j(data.notes.map((n) => [n.path, n.problem?.slice(0, 30) ?? null])),
+		"the page data has every note, none with a problem or a rebase, and marks the new one",
+		data.notes.length === 5 && data.notes.every((n) => n.problem === null && n.rebased === null) && byPath[`${S}/New note.md`]?.isNew === true,
+		j(data.notes.map((n) => [n.path, n.problem?.slice(0, 30) ?? null, n.rebased])),
 	);
+
+	// The user changes one note on disk after the page loaded: its compare-and-swap at
+	// Confirm loses, and it is failed (reopening would merge again).
+	await fs.writeFile(path.join(root, S, "Stale.md"), "the user changed this\n");
 
 	// ── Confirm: what each editor would show ────────────────────────────────────
 	const finals = data.notes.map((n) => {
 		if (n.path === `${S}/Edit.md`) return n.proposed.replace("Second line, edited.", "Second line."); // one chunk rejected
 		if (n.path === `${S}/Reject.md`) return n.original; // the whole note rejected
-		return n.proposed; // Fm, New note: accepted; Stale: accepted, but it cannot be written
+		return n.proposed; // Fm, New note: accepted; Stale: accepted, but its disk changed after the load
 	});
 	const t0 = performance.now();
 	const confirm = await httpRequest(`${url}confirm`, {
@@ -526,7 +529,7 @@ async function stagingChecks({ call }) {
 		!r.isError && lines[0] === `Review ${id} was confirmed by the user at ${saved.result.confirmedAt}. 5 notes:` &&
 			lines.includes(`- ${S}/Edit.md: modified by the user (diff below)`) &&
 			lines.includes(`- ${S}/Reject.md: rejected, nothing written`) &&
-			lines.some((l) => l.startsWith(`- ${S}/Stale.md: failed, nothing written: The note changed on disk`)) &&
+			lines.some((l) => l.startsWith(`- ${S}/Stale.md: failed, nothing written: The note changed on disk after the review page was opened`)) &&
 			r.blocks[1].startsWith(`Diff for ${S}/Edit.md, from the proposed text to what was written:`) &&
 			/-Second line, edited\.\n\+Second line\./.test(r.blocks[1]) &&
 			/\[notor-mcp\] failed: nothing was written for that note/.test(r.blocks.at(-1)),
@@ -855,6 +858,87 @@ async function pruneChecks() {
 	} finally {
 		await fresh.close();
 		for (const n of ["r-new1.json", "r-pend.json"]) await fs.rm(path.join(reviewsDir, n), { force: true });
+	}
+}
+
+async function mergeChecks({ call }) {
+	let r;
+	const reviewsDir = baseConfig.reviewsDir;
+	const changesBefore = (await changeLines()).length;
+	await call("replace_in_note", { path: `${S}/Merge`, changes: [{ old_text: "Second paragraph.", new_text: "Second paragraph, by Claude." }] });
+	await call("replace_in_note", { path: `${S}/Clash`, changes: [{ old_text: "Only paragraph.", new_text: "Only paragraph, by Claude." }] });
+
+	// The user edits both notes on disk after the edits were staged.
+	const userMerge = "# Merge\n\nFirst paragraph, by the user.\n\nSecond paragraph.\n";
+	const userClash = "Only paragraph, by the user.\n";
+	await fs.writeFile(path.join(root, S, "Merge.md"), userMerge);
+	await fs.writeFile(path.join(root, S, "Clash.md"), userClash);
+	await waitFor("Obsidian to see the user's edits", () =>
+		evalValue("return P.files.every(([p, n]) => app.vault.getAbstractFileByPath(p)?.stat.size === n);", {
+			files: [[`${S}/Merge.md`, Buffer.byteLength(userMerge)], [`${S}/Clash.md`, Buffer.byteLength(userClash)]],
+		}),
+	);
+
+	r = await call("submit_for_review", {});
+	const id = /^Submitted for review as (r-[0-9a-z]{4})/.exec(r.blocks[0])?.[1];
+	const serving = id ? JSON.parse(await fs.readFile(path.join(reviewsDir, `${id}.serving.json`), "utf8")) : null;
+	if (!id || !serving) {
+		check("a review is submitted for the merge checks", false, j(r.blocks));
+		return;
+	}
+	const post = (route, body) =>
+		httpRequest(`${serving.url}${route}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: j(body) });
+	try {
+		const t0 = performance.now();
+		const data = JSON.parse((await httpRequest(`${serving.url}review.json`)).body);
+		const ms = Math.round(performance.now() - t0);
+		const [merge, clash] = [`${S}/Merge.md`, `${S}/Clash.md`].map((p) => data.notes.find((n) => n.path === p));
+		const merged = "# Merge\n\nFirst paragraph, by the user.\n\nSecond paragraph, by Claude.\n";
+		const markers = `${data.markers.disk}\nOnly paragraph, by the user.\n=======\nOnly paragraph, by Claude.\n${data.markers.proposed}\n`;
+		check(
+			"opening the page merges a note that changed on disk: compared against the disk now, with the user's and Claude's edits combined, rebased",
+			merge?.original === userMerge && merge?.proposed === merged && j(merge?.rebased) === j({ conflicts: 0 }) && merge?.problem === null,
+			`${ms} ms for review.json; ${j(merge?.proposed)}`,
+		);
+		check(
+			"...and overlapping edits become one labelled conflict block, disk side first",
+			clash?.original === userClash && clash?.proposed === markers && j(clash?.rebased) === j({ conflicts: 1 }) &&
+				data.markers.disk === "<<<<<<< on disk now (changed after staging)" && data.markers.proposed === ">>>>>>> proposed by Claude",
+			j(clash?.proposed),
+		);
+		const finalsFor = (clashText) => data.notes.map((n) => (n.path === `${S}/Clash.md` ? clashText : n.proposed));
+		const refused = await post("confirm", { loadId: data.loadId, finals: finalsFor(markers) });
+		check(
+			"Confirm with conflict markers left is refused, and nothing is written",
+			refused.status === 400 && refused.body === `Conflict markers are left in ${S}/Clash.md. Nothing was written.` &&
+				(await disk(`${S}/Merge.md`)) === userMerge && (await disk(`${S}/Clash.md`)) === userClash,
+			`${refused.status} ${refused.body}`,
+		);
+		const resolved = "Only paragraph, by the user and by Claude.\n";
+		const confirm = await post("confirm", { loadId: data.loadId, finals: finalsFor(resolved) });
+		const result = confirm.status === 200 ? JSON.parse(confirm.body) : { notes: [] };
+		const byPath = Object.fromEntries(result.notes.map((n) => [n.path.slice(S.length + 1), n]));
+		const logged = (await changeLines()).slice(changesBefore);
+		check(
+			"Confirm writes the clean merge (applied, rebased) and the resolved conflict (modified, rebased) over the disk the page loaded, with change-log lines from the user's text",
+			confirm.status === 200 && byPath["Merge.md"]?.status === "applied" && byPath["Merge.md"]?.rebased === true &&
+				byPath["Clash.md"]?.status === "modified" && byPath["Clash.md"]?.rebased === true &&
+				(await disk(`${S}/Merge.md`)) === merged && (await disk(`${S}/Clash.md`)) === resolved &&
+				logged.length === 2 && logged.every((l) => l.reviewId === id) &&
+				logged.find((l) => l.path.endsWith("Merge.md"))?.beforeHash === createHash("sha256").update(userMerge).digest("hex"),
+			`${confirm.status}; ${j(Object.entries(byPath).map(([k, v]) => [k, v.status, v.rebased]))}`,
+		);
+		r = await call("get_review_result", { review_id: id });
+		check(
+			"get_review_result says both were rebased, with the diff against Claude's proposal and the rebase hint",
+			r.text.includes(`- ${S}/Merge.md: applied as proposed, rebased onto changes made on disk after staging (diff below)`) &&
+				r.text.includes(`- ${S}/Clash.md: modified by the user, rebased onto changes made on disk after staging (diff below)`) &&
+				/-First paragraph\.\n\+First paragraph, by the user\./.test(r.text) && /\[notor-mcp\] rebased: the note had changed on disk/.test(r.text),
+			j(r.blocks[0]),
+		);
+		await waitFor("the review process to exit", async () => pidGone(serving.pid), 10_000).catch(() => {});
+	} finally {
+		if (!pidGone(serving.pid)) process.kill(serving.pid, "SIGTERM");
 	}
 }
 
@@ -1350,6 +1434,7 @@ try {
 	await stagingChecks(server);
 	await discardChecks(server);
 	await heldChecks(server);
+	await mergeChecks(server);
 	await heartbeatChecks(server);
 	await pruneChecks();
 

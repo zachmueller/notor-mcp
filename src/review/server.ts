@@ -17,7 +17,8 @@
 // Routes, all under the token:
 //   GET  ""                the page
 //   GET  page.js, page.css, review-bundle.js
-//   GET  review.json       the notes, read from disk now, with a `loadId`
+//   GET  review.json       the notes, read from disk now (a note that changed since
+//                          staging is merged with the disk again), with a `loadId`
 //   POST confirm           {loadId, finals: string[]}: write, save the result, finish
 //   POST discard           {loadId}: mark the review discarded, write nothing, finish
 //   POST heartbeat         {loadId}: the page is still open (every 15 s)
@@ -40,7 +41,8 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BackendError } from "../backend/types.js";
-import { confirmNotes, loadNotes, originalOf, type ConfirmDeps, type LoadedNote } from "./confirm.js";
+import { confirmNotes, loadNotes, unresolved, type ConfirmDeps, type LoadedNote } from "./confirm.js";
+import { MARKER_DISK, MARKER_PROPOSED } from "./merge.js";
 import { discardReview, readReview, saveReview, type NoteResult, type Review } from "./store.js";
 
 export const REVIEW_HOST = "127.0.0.1";
@@ -120,10 +122,13 @@ const securityHeaders = (nonce: string | null) => ({
 /** The page's view of the notes. */
 export interface PageNote {
 	path: string;
-	/** What the editor compares against: the note's base, or "" for a new note. */
+	/** What the editor compares against: the note on disk now, or "" for a new note. */
 	original: string;
+	/** What the editor starts with: the staged version, or its merge with the disk. */
 	proposed: string;
 	isNew: boolean;
+	/** Set when the note changed on disk after staging and was merged: how many conflicts. */
+	rebased: { conflicts: number } | null;
 	/** Why Confirm will not write this note, or null. */
 	problem: string | null;
 }
@@ -244,14 +249,17 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 		const loadId = randomBytes(8).toString("hex");
 		loads.set(loadId, loaded);
 		alive();
-		const notes: PageNote[] = loaded.map(({ note, problem }) => ({
+		const notes: PageNote[] = loaded.map(({ note, original, proposed, rebased, problem }) => ({
 			path: note.path,
-			original: originalOf(note),
-			proposed: note.proposedContent,
+			original,
+			proposed,
 			isNew: note.baseContent === null,
+			rebased,
 			problem,
 		}));
-		return { id: review.id, createdAt: review.createdAt, loadId, notes };
+		// The page blocks Confirm while a note has an opening or closing marker line.
+		const markers = { disk: MARKER_DISK, proposed: MARKER_PROPOSED };
+		return { id: review.id, createdAt: review.createdAt, loadId, markers, notes };
 	}
 
 	/** The checks both POSTs share. Returns the parsed body and the page load it names. */
@@ -312,6 +320,9 @@ export async function startReviewServer(options: ReviewServerOptions): Promise<R
 		if (!Array.isArray(finals) || finals.length !== loaded.length || !finals.every((f) => typeof f === "string")) {
 			throw new HttpError(400, `Expected "finals": one string per note (${loaded.length}).`);
 		}
+		// The page never sends these; a backstop, so a marker is never written.
+		const left = unresolved(loaded, finals as string[]);
+		if (left.length > 0) throw new HttpError(400, `Conflict markers are left in ${left.join(", ")}. Nothing was written.`);
 		await claim();
 
 		let results: NoteResult[];

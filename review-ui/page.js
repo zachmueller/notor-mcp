@@ -6,6 +6,12 @@
 // posts each editor's text. Discard takes two clicks (the first one arms it for a few
 // seconds) and posts only the page load's id.
 //
+// A note that changed on disk after its edits were staged arrives merged with the disk
+// (`rebased`). Where changes overlap, it holds conflict marker blocks, and Confirm stays
+// disabled while any note has an opening or closing marker line (their exact text comes
+// from the server; a bare `=======` never counts, so a setext heading can't block). The
+// hint above such a note says what to do; it is never part of the note's text.
+//
 // While it is open, the page sends a heartbeat every 15 s, and `closing` when it goes
 // away, so the review process can exit about a minute after the tab is closed. When a
 // heartbeat can't reach the process, the process is gone: the page says so and can no
@@ -32,6 +38,18 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 let reviews = [];
 let loadId = null;
 let reviewId = null;
+let markers = null;
+
+/** Whether a text still holds an opening or closing conflict marker line. */
+const hasMarkers = (text) =>
+	!!markers && text.split("\n").some((line) => {
+		const l = line.endsWith("\r") ? line.slice(0, -1) : line;
+		return l === markers.disk || l === markers.proposed;
+	});
+
+const CONFLICT_HINT =
+	"This note changed on disk after the edits were staged, and some changes overlap. Resolve each block between the marker lines " +
+	"(keep, combine or delete each side) and remove the markers, or Reject note. Confirm stays disabled until then.";
 let done = false;
 let heartbeat = null;
 const HEARTBEAT_MS = 15_000;
@@ -82,16 +100,28 @@ addEventListener("pagehide", () => {
 function refresh() {
 	if (done) return;
 	let undecided = 0;
+	let blocked = 0;
 	for (const r of reviews) {
 		if (r.note.problem) continue;
 		const pending = r.api.pendingChunks();
-		undecided += pending;
 		const doc = r.api.getDoc();
 		const rejected = doc === r.note.original;
-		r.badge.textContent = rejected ? (r.note.isNew ? "rejected: will not be created" : "rejected: no change") : `${plural(pending, "chunk", "chunks")} undecided`;
-		r.badge.classList.toggle("rejected", rejected);
+		const conflicted = hasMarkers(doc);
+		if (conflicted) blocked++;
+		else undecided += pending;
+		r.badge.textContent = conflicted
+			? "conflict markers left"
+			: rejected
+				? r.note.isNew ? "rejected: will not be created" : "rejected: no change"
+				: r.unchanged ? "nothing left to change" : `${plural(pending, "chunk", "chunks")} undecided`;
+		r.badge.classList.toggle("rejected", rejected && !conflicted);
+		r.badge.classList.toggle("conflict", conflicted);
 	}
-	confirmBtn.textContent = undecided > 0 ? `Confirm (${plural(undecided, "chunk", "chunks")} undecided, kept as proposed)` : "Confirm";
+	confirmBtn.disabled = blocked > 0;
+	confirmBtn.textContent =
+		blocked > 0
+			? `Confirm (resolve the conflict markers in ${plural(blocked, "note", "notes")} first)`
+			: undecided > 0 ? `Confirm (${plural(undecided, "chunk", "chunks")} undecided, kept as proposed)` : "Confirm";
 }
 
 function render(data) {
@@ -100,16 +130,28 @@ function render(data) {
 	reviewId = data.id;
 	statusEl.textContent = `${plural(data.notes.length, "note", "notes")}, submitted ${new Date(data.createdAt).toLocaleString()}`;
 	loadId = data.loadId;
+	markers = data.markers;
 	reviews = data.notes.map((note) => {
 		const badge = el("span", { className: "badge" });
 		const rejectBtn = el("button", { textContent: "Reject note", disabled: !!note.problem });
 		const bar = el("div", { className: "bar" }, el("span", { className: "path", textContent: note.path }));
 		if (note.isNew) bar.append(el("span", { className: "badge new", textContent: "new note" }));
+		const conflicts = note.rebased?.conflicts ?? 0;
+		if (note.rebased) {
+			bar.append(el("span", { className: "badge rebased", textContent: conflicts > 0 ? `rebased, ${plural(conflicts, "conflict", "conflicts")}` : "rebased" }));
+		}
 		bar.append(badge, rejectBtn);
 		const section = el("section", { className: "note" }, bar);
+		const unchanged = !!note.rebased && note.proposed === note.original;
 		if (note.problem) {
 			section.append(el("div", { className: "problem", textContent: note.problem }));
 			badge.textContent = "will not be written";
+		} else if (conflicts > 0) {
+			section.append(el("div", { className: "hint", textContent: CONFLICT_HINT }));
+		} else if (unchanged) {
+			section.append(el("div", { className: "hint", textContent: "This note changed on disk after the edits were staged, and the note on disk already has every proposed change: nothing is left to write." }));
+		} else if (note.rebased) {
+			section.append(el("div", { className: "hint", textContent: "This note changed on disk after the edits were staged. The proposed changes are shown merged with the note as it is now." }));
 		}
 		const host = el("div");
 		section.append(host);
@@ -122,9 +164,8 @@ function render(data) {
 			onChange: refresh,
 		});
 		rejectBtn.addEventListener("click", () => { api.rejectAll(); refresh(); });
-		return { note, api, badge, rejectBtn };
+		return { note, api, badge, rejectBtn, unchanged };
 	});
-	confirmBtn.disabled = false;
 	discardBtn.disabled = false;
 	refresh();
 	startHeartbeat();
@@ -146,7 +187,8 @@ function showResult(body) {
 	resultEl.replaceChildren(el("h2", { textContent: "Confirmed. You can close this tab." }));
 	const list = el("ul");
 	for (const n of body.notes) {
-		const line = el("li", {}, el("span", { className: `s-${n.status}`, textContent: n.status }), ` ${n.path}`);
+		const line = el("li", {}, el("span", { className: `s-${n.status}`, textContent: n.status }), ` ${n.path}${n.rebased ? " (rebased)" : ""}`);
+		if (n.unchanged) line.append(el("div", { textContent: "Nothing written: the note on disk already had every proposed change." }));
 		if (n.reason) line.append(el("div", { textContent: n.reason }));
 		if (n.warning) line.append(el("div", { textContent: n.warning }));
 		list.append(line);
@@ -191,7 +233,7 @@ discardBtn.addEventListener("click", async () => {
 		if (unreachable(e)) return gone(true);
 		statusEl.append(el("span", { className: "error", textContent: `Discard failed: ${e.message}` }));
 		discardBtn.disabled = false;
-		confirmBtn.disabled = false;
+		refresh();
 	}
 });
 
@@ -211,8 +253,8 @@ confirmBtn.addEventListener("click", async () => {
 		statusEl.textContent = "";
 		if (unreachable(e)) return gone(true);
 		statusEl.append(el("span", { className: "error", textContent: `Confirm failed: ${e.message}` }));
-		confirmBtn.disabled = false;
 		discardBtn.disabled = false;
+		refresh();
 	}
 });
 

@@ -10,6 +10,7 @@ import { MemoryChangeLog } from "../change-log.js";
 import { PathGate } from "../gate.js";
 import { parsePrefix } from "../paths.js";
 import { startReviewServer, type IdleReason, type PageTiming, type RunningReview } from "./server.js";
+import { MARKER_DISK, MARKER_PROPOSED } from "./merge.js";
 import { createReview, discardReview, readReview, type Review } from "./store.js";
 
 // The review server over real HTTP on loopback, without a browser.
@@ -130,16 +131,39 @@ describe("the review server", () => {
 		expect([r.status, r.body]).toEqual([503, "Obsidian is not running. Start it, then reload this page."]);
 	});
 
-	it("gives the page each note's original and proposed text", async () => {
+	it("gives the page each note's original and proposed text, merged where the disk changed, and the marker lines", async () => {
 		const { load, backend } = await setup();
 		backend.write("notes/B.md", "changed\n");
-		const data = await load();
+		const data = (await load()) as Awaited<ReturnType<typeof load>> & { markers: unknown };
 		expect(data.loadId).toMatch(/^[0-9a-f]{16}$/);
+		expect(data.markers).toEqual({ disk: MARKER_DISK, proposed: MARKER_PROPOSED });
 		expect(data.notes).toEqual([
-			{ path: "notes/A.md", original: "one\ntwo\nthree\n", proposed: "ONE\ntwo\nTHREE\n", isNew: false, problem: null },
-			{ path: "notes/B.md", original: "b\n", proposed: "B\n", isNew: false, problem: expect.stringMatching(/changed on disk/) },
-			{ path: "notes/New.md", original: "", proposed: "# New\n", isNew: true, problem: null },
+			{ path: "notes/A.md", original: "one\ntwo\nthree\n", proposed: "ONE\ntwo\nTHREE\n", isNew: false, rebased: null, problem: null },
+			{
+				path: "notes/B.md", original: "changed\n", proposed: `${MARKER_DISK}\nchanged\n=======\nB\n${MARKER_PROPOSED}\n`,
+				isNew: false, rebased: { conflicts: 1 }, problem: null,
+			},
+			{ path: "notes/New.md", original: "", proposed: "# New\n", isNew: true, rebased: null, problem: null },
 		]);
+	});
+
+	it("merges again on every load, against the disk of that moment", async () => {
+		const { load, backend } = await setup();
+		backend.write("notes/A.md", "one\ntwo\nthree\nfour\n");
+		expect((await load()).notes[0]).toMatchObject({ original: "one\ntwo\nthree\nfour\n", rebased: { conflicts: 1 } });
+		backend.write("notes/A.md", "one\ntwo\nthree\n");
+		expect((await load()).notes[0]).toMatchObject({ original: "one\ntwo\nthree\n", proposed: "ONE\ntwo\nTHREE\n", rebased: null });
+	});
+
+	it("refuses a Confirm whose texts still hold conflict markers, and writes nothing", async () => {
+		const { request, prefix, json, load, backend, review, reviewsDir } = await setup();
+		backend.write("notes/B.md", "changed\n");
+		const { loadId, notes } = await load();
+		const finals = notes.map((n) => n["proposed"] as string);
+		const r = await request(`${prefix}confirm`, json({ loadId, finals }));
+		expect([r.status, r.body]).toEqual([400, "Conflict markers are left in notes/B.md. Nothing was written."]);
+		expect(backend.writes).toEqual([]);
+		expect((await readReview(reviewsDir, review.id))?.status).toBe("pending");
 	});
 
 	it("takes Confirm only as a JSON POST from its own origin, for the notes it loaded", async () => {

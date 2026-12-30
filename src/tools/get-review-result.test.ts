@@ -198,3 +198,26 @@ describe("get_review_result", () => {
 		expect((await get(` ${review.id} `)).blocks[0]).toMatch(/is pending/);
 	});
 });
+
+describe("get_review_result for rebased notes", () => {
+	it("says which notes were rebased, shows a rebased note's diff even when applied, and adds the rebase hint", async () => {
+		const { submit, confirm, get } = await setup();
+		const review = await submit();
+		await confirm(review, [
+			{ path: "notes/A.md", status: "applied", rebased: true, diff: DIFF },
+			{ path: "notes/B.md", status: "applied", rebased: true, unchanged: true },
+			{ path: "notes/C.md", status: "failed", rebased: true, reason: "The note changed on disk after the review page was opened, so nothing was written." },
+			{ path: "notes/D.md", status: "applied" },
+		]);
+		const r = await get(review.id);
+		expect(r.blocks[0]?.split("\n").slice(1)).toEqual([
+			"- notes/A.md: applied as proposed, rebased onto changes made on disk after staging (diff below)",
+			"- notes/B.md: applied, rebased onto changes made on disk after staging; nothing written, the note on disk already had every proposed change",
+			"- notes/C.md: failed, rebased onto changes made on disk after staging, nothing written: The note changed on disk after the review page was opened, so nothing was written.",
+			"- notes/D.md: applied as proposed",
+		]);
+		expect(r.blocks[1]).toMatch(/^Diff for notes\/A\.md, from the proposed text to what was written:\n/);
+		expect(r.blocks.at(-1)).toContain("[notor-mcp] rebased: the note had changed on disk after the edits were staged");
+		expect(r.blocks).toHaveLength(3);
+	});
+});

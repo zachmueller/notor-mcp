@@ -14,6 +14,9 @@ section.note .path { font-family: ui-monospace, monospace; flex: 1; overflow-wra
 .badge { font-size: 12px; padding: 1px 8px; border-radius: 10px; background: #eef; white-space: nowrap; }
 .badge.new { background: #efe; }
 .badge.rejected { background: #eee; }
+.badge.rebased { background: #e8f0fe; }
+.badge.conflict { background: #ffe3e3; color: #a40e26; }
+.hint { padding: 8px 12px; background: #eef4ff; border-bottom: 1px solid #c8d8f8; }
 .problem { padding: 8px 12px; background: #fff4e0; border-bottom: 1px solid #f0d8a8; }
 .cm-editor { font-size: 13px; }
 .frozen { opacity: 0.7; }

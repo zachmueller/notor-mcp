@@ -86,15 +86,18 @@ function discarded(review: Review): ToolResult {
 
 function noteLine(n: NoteResult): string {
 	const warning = n.warning ? ` (${n.warning})` : "";
+	const rebased = n.rebased ? ", rebased onto changes made on disk after staging" : "";
 	switch (n.status) {
 		case "applied":
-			return `- ${n.path}: applied as proposed${warning}`;
+			return n.unchanged
+				? `- ${n.path}: applied${rebased}; nothing written, the note on disk already had every proposed change`
+				: `- ${n.path}: applied as proposed${rebased}${n.diff ? " (diff below)" : ""}${warning}`;
 		case "modified":
-			return `- ${n.path}: modified by the user (diff below)${warning}`;
+			return `- ${n.path}: modified by the user${rebased} (diff below)${warning}`;
 		case "rejected":
-			return `- ${n.path}: rejected, nothing written`;
+			return `- ${n.path}: rejected${rebased}, nothing written`;
 		case "failed":
-			return `- ${n.path}: failed, nothing written: ${n.reason ?? "no reason recorded"}`;
+			return `- ${n.path}: failed${rebased}, nothing written: ${n.reason ?? "no reason recorded"}`;
 	}
 }
 
@@ -105,6 +108,9 @@ const HINTS: Record<NoteResult["status"], string> = {
 	failed: "failed: nothing was written for that note. Read it again with read_note, and ask the user whether to stage the edits again.",
 };
 
+const REBASED_HINT =
+	"rebased: the note had changed on disk after the edits were staged, and the review merged them with those changes. Its diff, against your proposal, shows the changes on disk as well as the user's.";
+
 function confirmed(review: Review, result: ReviewResult): ToolResult {
 	const results = result.notes;
 	const head =
@@ -112,13 +118,14 @@ function confirmed(review: Review, result: ReviewResult): ToolResult {
 		`${plural(results.length, "note")}:\n${results.map(noteLine).join("\n")}`;
 	const statuses = (["applied", "modified", "rejected", "failed"] as const).filter((s) => results.some((n) => n.status === s));
 	const hints = statuses.map((s) => HINTS[s]);
+	if (results.some((n) => n.rebased)) hints.push(REBASED_HINT);
 
 	// Diffs share what is left of the budget, in order. A cut is reported in the notice.
 	const diffs: string[] = [];
 	const cuts: string[] = [];
 	let budget = REVIEW_RESULT_MAX_CHARS - head.length - hints.join("\n").length - 600;
 	for (const n of results) {
-		if (n.status !== "modified" || n.diff === undefined) continue;
+		if (n.diff === undefined) continue;
 		const title = `Diff for ${n.path}, from the proposed text to what was written:\n`;
 		const lines = n.diff.replace(/\n$/, "").split("\n");
 		const room = budget - title.length;

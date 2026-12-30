@@ -4,7 +4,8 @@ import { BackendError } from "../backend/types.js";
 import { MemoryChangeLog } from "../change-log.js";
 import { PathGate } from "../gate.js";
 import { parsePrefix } from "../paths.js";
-import { confirmNotes, loadNotes, statusOf } from "./confirm.js";
+import { confirmNotes, loadNotes, statusOf, unresolved, type LoadedNote } from "./confirm.js";
+import { MARKER_DISK, MARKER_PROPOSED } from "./merge.js";
 import type { Review, ReviewNote } from "./store.js";
 
 const note = (path: string, baseContent: string | null, proposedContent: string): ReviewNote => ({
@@ -28,13 +29,36 @@ function setup(notes: ReviewNote[], files: Record<string, string>, excludePaths:
 	return { backend, changeLog, deps, review, disk, log };
 }
 
+const loadedOf = (n: ReviewNote, over: Partial<LoadedNote> = {}): LoadedNote => ({
+	note: n, disk: n.baseContent, original: n.baseContent ?? "", proposed: n.proposedContent, rebased: null, problem: null, ...over,
+});
+
 describe("statusOf", () => {
-	it("compares the final text with the proposal and with the original", () => {
-		const n = note("a.md", "old\n", "new\n");
+	it("compares the final text with the proposal and with the original the page showed", () => {
+		const n = loadedOf(note("a.md", "old\n", "new\n"));
 		expect(statusOf(n, "new\n")).toBe("applied");
 		expect(statusOf(n, "old\n")).toBe("rejected");
 		expect(statusOf(n, "other\n")).toBe("modified");
-		expect(statusOf(note("b.md", null, "x"), "")).toBe("rejected");
+		expect(statusOf(loadedOf(note("b.md", null, "x")), "")).toBe("rejected");
+	});
+
+	it("for a rebased note, compares with the merge and the disk; a conflicted one is never applied as shown", () => {
+		const clean = loadedOf(note("a.md", "old\n", "new\n"), { original: "disk\n", proposed: "merged\n", rebased: { conflicts: 0 } });
+		expect(statusOf(clean, "merged\n")).toBe("applied");
+		expect(statusOf(clean, "disk\n")).toBe("rejected");
+		expect(statusOf(clean, "new\n")).toBe("modified");
+		const conflicted = loadedOf(note("a.md", "old\n", "new\n"), { original: "disk\n", proposed: "<markers>\n", rebased: { conflicts: 1 } });
+		expect(statusOf(conflicted, "<markers>\n")).toBe("modified");
+		expect(statusOf(conflicted, "disk\n")).toBe("rejected");
+	});
+});
+
+describe("unresolved", () => {
+	it("names the notes whose final text still has an opening or closing marker", () => {
+		const a = loadedOf(note("a.md", "x", "y"));
+		const b = loadedOf(note("b.md", "x", "y"));
+		expect(unresolved([a, b], ["Title\n=======\n", `${MARKER_DISK}\nx\n=======\ny\n${MARKER_PROPOSED}\n`])).toEqual(["b.md"]);
+		expect(unresolved([a], [`x\n${MARKER_PROPOSED}\r\n`])).toEqual(["a.md"]);
 	});
 });
 
@@ -51,13 +75,28 @@ describe("loadNotes", () => {
 			{ "notes/Same.md": "same\n", "notes/Changed.md": "after\n", "notes/Taken.md": "someone else's\n" },
 		);
 		const loaded = await loadNotes(backend, review);
-		expect(loaded.map((l) => [l.disk, l.problem?.slice(0, 40) ?? null])).toEqual([
-			["same\n", null],
-			["after\n", "The note changed on disk after the edits"],
-			[null, "The note is gone from the vault (deleted"],
-			[null, null],
-			["someone else's\n", "A note at this path was created after th"],
+		expect(loaded.map((l) => [l.disk, l.problem?.slice(0, 40) ?? null, l.rebased])).toEqual([
+			["same\n", null, null],
+			["after\n", null, { conflicts: 1 }],
+			[null, "The note is gone from the vault (deleted", null],
+			[null, null, null],
+			["someone else's\n", "A note at this path was created after th", null],
 		]);
+	});
+
+	it("merges a note that changed on disk: compared against the disk now, the merge as the proposal", async () => {
+		const { backend, review } = setup(
+			[note("notes/A.md", "one\n\ntwo\n\nthree\n", "ONE\n\ntwo\n\nthree\n"), note("notes/B.md", "b\n", "B\n")],
+			{ "notes/A.md": "one\n\ntwo\n\nTHREE (user)\n", "notes/B.md": "b (user)\n" },
+		);
+		const [a, b] = await loadNotes(backend, review);
+		expect(a).toMatchObject({ original: "one\n\ntwo\n\nTHREE (user)\n", proposed: "ONE\n\ntwo\n\nTHREE (user)\n", rebased: { conflicts: 0 }, problem: null });
+		expect(b).toMatchObject({
+			original: "b (user)\n",
+			proposed: `${MARKER_DISK}\nb (user)\n=======\nB\n${MARKER_PROPOSED}\n`,
+			rebased: { conflicts: 1 },
+			problem: null,
+		});
 	});
 });
 
@@ -85,18 +124,47 @@ describe("confirmNotes", () => {
 		]);
 	});
 
-	it("fails a note that changed on disk before the page loaded, without writing it", async () => {
-		const { deps, review, disk, backend } = setup([note("notes/A.md", "a\n", "A\n")], { "notes/A.md": "user's edit\n" });
-		const results = await confirmNotes(deps, review, await loadNotes(backend, review), ["A\n"]);
-		expect(results).toEqual([{ path: "notes/A.md", status: "failed", reason: expect.stringMatching(/changed on disk after the edits were staged/) }]);
-		expect(await disk("notes/A.md")).toBe("user's edit\n");
-		expect(backend.writes).toEqual([]);
+	it("writes a cleanly rebased note over the disk the page loaded, marked rebased, with the diff from Claude's proposal", async () => {
+		const base = "one\n\ntwo\n";
+		const { deps, review, disk, backend, changeLog } = setup([note("notes/A.md", base, "ONE\n\ntwo\n")], { "notes/A.md": "one\n\ntwo (user)\n" });
+		const loaded = await loadNotes(backend, review);
+		const results = await confirmNotes(deps, review, loaded, ["ONE\n\ntwo (user)\n"]);
+		expect(results[0]).toMatchObject({ path: "notes/A.md", status: "applied", rebased: true });
+		expect(results[0]?.diff).toContain("-two\n+two (user)");
+		expect(await disk("notes/A.md")).toBe("ONE\n\ntwo (user)\n");
+		expect(changeLog.entries).toEqual([{ tool: "review", path: "notes/A.md", before: "one\n\ntwo (user)\n", after: "ONE\n\ntwo (user)\n", reviewId: "r-test" }]);
 	});
 
-	it("still lets the reviewer reject such a note: rejected, not failed", async () => {
-		const { deps, review, backend } = setup([note("notes/A.md", "a\n", "A\n")], { "notes/A.md": "user's edit\n" });
-		const results = await confirmNotes(deps, review, await loadNotes(backend, review), ["a\n"]);
-		expect(results).toEqual([{ path: "notes/A.md", status: "rejected" }]);
+	it("rejects a rebased note left as the disk, and fails one whose disk changed again after the page loaded", async () => {
+		const { deps, review, disk, backend } = setup(
+			[note("notes/A.md", "a\n\nb\n", "A\n\nb\n"), note("notes/B.md", "x\n\ny\n", "X\n\ny\n")],
+			{ "notes/A.md": "a\n\nb (user)\n", "notes/B.md": "x\n\ny (user)\n" },
+		);
+		const loaded = await loadNotes(backend, review);
+		backend.write("notes/B.md", "typed again\n");
+		const results = await confirmNotes(deps, review, loaded, ["a\n\nb (user)\n", "X\n\ny (user)\n"]);
+		expect(results[0]).toEqual({ path: "notes/A.md", status: "rejected", rebased: true });
+		expect(results[1]).toMatchObject({ status: "failed", rebased: true, reason: expect.stringMatching(/changed on disk after the review page was opened/) });
+		expect(await disk("notes/B.md")).toBe("typed again\n");
+	});
+
+	it("reports a conflicted note resolved by the reviewer as modified, rebased", async () => {
+		const { deps, review, disk, backend } = setup([note("notes/A.md", "a\n", "A\n")], { "notes/A.md": "a (user)\n" });
+		const loaded = await loadNotes(backend, review);
+		expect(loaded[0]?.rebased).toEqual({ conflicts: 1 });
+		const results = await confirmNotes(deps, review, loaded, ["A (both)\n"]);
+		expect(results[0]).toMatchObject({ status: "modified", rebased: true });
+		expect(await disk("notes/A.md")).toBe("A (both)\n");
+	});
+
+	it("writes nothing for a rebased note whose disk already has every proposed change", async () => {
+		const { deps, review, backend, changeLog } = setup([note("notes/A.md", "a\n\nb\n", "A\n\nb\n")], { "notes/A.md": "A\n\nb (user)\n" });
+		const loaded = await loadNotes(backend, review);
+		expect(loaded[0]).toMatchObject({ original: "A\n\nb (user)\n", proposed: "A\n\nb (user)\n", rebased: { conflicts: 0 } });
+		const results = await confirmNotes(deps, review, loaded, ["A\n\nb (user)\n"]);
+		expect(results).toEqual([{ path: "notes/A.md", status: "applied", unchanged: true, rebased: true }]);
+		expect(backend.writes).toEqual([]);
+		expect(changeLog.entries).toEqual([]);
 	});
 
 	it("fails a note that changed after the page loaded (the compare-and-swap loses), and goes on with the next", async () => {

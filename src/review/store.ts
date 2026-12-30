@@ -48,6 +48,10 @@ export interface NoteResult {
 	diff?: string;
 	/** Something to know about a note that was written (its change-log line is missing). */
 	warning?: string;
+	/** The note changed on disk after staging, and the proposal was merged with it. */
+	rebased?: boolean;
+	/** `applied` with nothing to write: the disk already had every proposed change. */
+	unchanged?: boolean;
 }
 
 export interface ReviewResult {
